@@ -22,6 +22,7 @@ import Invoices           from './pages/Invoices'
 import Drip               from './pages/Drip'
 import Analytics          from './pages/Analytics'
 import Calls              from './pages/Calls'
+import SearchPage         from './pages/Search'
 
 function ProtectedApp() {
   const { loadFromRedis, checkGmailStatus, setProfiles, profiles, logActivity } = useCRM()
@@ -81,6 +82,7 @@ function ProtectedApp() {
         <Route path="/drip"          element={<Drip />} />
         <Route path="/analytics"     element={<Analytics />} />
         <Route path="/calls"         element={<Calls />} />
+        <Route path="/find"          element={<SearchPage />} />
       </Routes>
       </ErrorBoundary>
     </Layout>

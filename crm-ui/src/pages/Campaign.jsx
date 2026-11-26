@@ -5,7 +5,8 @@ import { Btn, Card, PageHeader, toast } from '../components/ui'
 import RichEditor, { htmlToPlain, plainToHtml } from '../components/RichEditor'
 import { Play, Zap, RefreshCw, ChevronLeft, ChevronRight, Plus, X, Calendar, Pencil, Check } from 'lucide-react'
 import * as campaignRunner from '../campaignRunner'
-import { isSendable } from '../utils'
+import { isSendable, sendBlockReason } from '../utils'
+import SendPreview from '../components/SendPreview'
 
 // Build a clean signature string from a "Name - Company" display name
 function buildSignature(senderDisplayName) {
@@ -315,6 +316,8 @@ export default function Campaign() {
 
   // Scheduling state
   const [scheduleTime, setScheduleTime]     = useState('')
+  const [preview, setPreview]               = useState(null)   // null | 'run' | 'schedule' — the final-check screen
+  const [previewBusy, setPreviewBusy]       = useState(false)
   const [schedSaving, setSchedSaving]       = useState(false)
 
   const activeProfiles = profiles.filter(p => p.active)
@@ -335,11 +338,14 @@ export default function Campaign() {
 
   const currentVariant = variants[variantIdx] || { subject: 'Subject will appear here', body: 'Fill the Campaign Brief and click Generate Variants...' }
 
-  function getTargets() {
-    // Always exclude soft-deleted leads — and anyone who must not be mailed (bad / bounced / duplicate
-    // address, unsubscribed, "not interested"): see isSendable() in utils.js. Every target mode below
-    // starts from this list, so none of them can pick such a lead.
-    const activeLeads = leads.filter(isSendable)
+  // The recipients: the audience the target mode selects MINUS everyone who must not be mailed (bad /
+  // bounced / duplicate address, opted out, on hold, "not interested" — see sendBlockReason() in utils.js).
+  function getTargets() { return getTargetPool().filter(isSendable) }
+  // Everyone in that audience who is held back, with the reason → the pre-send exclusion report.
+  function getExcluded() { return getTargetPool().filter(l => !isSendable(l)).map(l => ({ lead: l, reason: sendBlockReason(l) })) }
+  // The audience as the target mode selects it (trash excluded), BEFORE the do-not-mail rules.
+  function getTargetPool() {
+    const activeLeads = leads.filter(l => l && !l.deleted)
     if (followupIds) return activeLeads.filter(l => followupIds.has(l.id))
     if (followupCampaignLeads) return activeLeads.filter(l => followupCampaignLeads.has(l.id))
     const fv = cfg.filterVal.trim().toLowerCase()
@@ -476,7 +482,18 @@ export default function Campaign() {
     setDelivLoading(false)
   }
 
-  async function runCampaign() {
+  // "Run Campaign" opens the final-check screen; nothing is sent until it is confirmed there.
+  function runCampaign() {
+    if (modeRef.current === 'custom') {
+      if (!customSubjRef.current.trim()) { toast('Custom mode: enter a Subject line first', 'error'); return }
+      if (!htmlToPlain(customBodyHtmlRef.current).trim()) { toast('Custom mode: write your email content first', 'error'); return }
+    }
+    if (!activeProfiles.filter(p => selectedSenders.has(p.user||p.email||'')).length) { toast('Select at least one sender account', 'error'); return }
+    if (!getTargets().length) { toast(getExcluded().length ? 'Everyone in this audience is excluded (opted out, on hold, bounced…) — nothing to send' : 'No leads match this audience', 'error'); return }
+    setPreview('run')
+  }
+
+  async function doRunCampaign(isTest) {
     // Always read from refs — avoids stale React closure when button is clicked rapidly.
     // Refs are updated IMMEDIATELY in setModeSync/setCustomBodySync/setVariantsSync
     // so they always reflect the latest editor content regardless of React's render cycle.
@@ -536,6 +553,7 @@ export default function Campaign() {
         body: JSON.stringify({
           id:      campaignId,
           name:    campaignName,
+          is_test: !!isTest,
           target:  cfg.target,
           sender:  cfg.sender,
           brief,
@@ -599,13 +617,34 @@ export default function Campaign() {
     setTimeout(() => navigate('/history'), 600)
   }
 
-  async function scheduleCampaign() {
+  // "Schedule" opens the final-check screen; nothing is saved until it is confirmed there.
+  function scheduleCampaign() {
+    if (!scheduleTime) { toast('Pick a date and time first', 'error'); return }
+    if (new Date(scheduleTime).getTime() <= Date.now()) { toast('Schedule time must be in the future', 'error'); return }
+    if (modeRef.current === 'custom') {
+      if (!customSubjRef.current.trim()) { toast('Custom mode: enter a Subject line first', 'error'); return }
+      if (!htmlToPlain(customBodyHtmlRef.current).trim()) { toast('Custom mode: write your email content first', 'error'); return }
+    } else if (!variantsRef.current.length) { toast('Generate the email variants first (or switch to Custom)', 'error'); return }
+    if (!activeProfiles.filter(p => selectedSenders.has(p.user || p.email || '')).length) { toast('Select at least one sender account', 'error'); return }
+    if (!getTargets().length) { toast('No sendable leads in this audience', 'error'); return }
+    setPreview('schedule')
+  }
+
+  async function doScheduleCampaign(isTest) {
     if (!scheduleTime) { toast('Pick a date and time first', 'error'); return }
     const scheduledAt = new Date(scheduleTime).getTime()
     if (scheduledAt <= Date.now()) { toast('Schedule time must be in the future', 'error'); return }
 
     const senderProfiles = activeProfiles.filter(p => selectedSenders.has(p.user || p.email || ''))
     if (!senderProfiles.length) { toast('Select at least one sender account', 'error'); return }
+    // What the SERVER will send, stored with the schedule: the copy as it is right now (custom text
+    // included — it used to be left out, so a scheduled Custom campaign went out with fallback text)
+    // and the exact recipient list shown in the final check.
+    const schedMode       = modeRef.current
+    const schedCustomSubj = customSubjRef.current.trim()
+    const schedCustomBody = htmlToPlain(customBodyHtmlRef.current).trim()
+    const schedVariants   = variantsRef.current
+    const schedTargetIds  = getTargets().map(l => l.id)
 
     const campId = `camp_${Date.now()}`
     setSchedSaving(true)
@@ -616,16 +655,22 @@ export default function Campaign() {
         body: JSON.stringify({
           id:           campId,
           name:         campaignName,
+          is_test:      !!isTest,
           target:       cfg.target,
           sender:       cfg.sender,
           brief,
-          variants,
+          variants:     schedVariants,
           stats:        { sent: 0, failed: 0, skipped: 0 },
           status:       'SCHEDULED',
           scheduled_at: scheduledAt,
           schedule_config: {
             cfg,
-            variants,
+            variants:           schedVariants,
+            mode:               schedMode,
+            customSubj:         schedCustomSubj,
+            customBody:         schedCustomBody,
+            targetIds:          schedTargetIds,
+            server_side:        true,
             selectedSenders:    [...selectedSenders],
             selectedAttachments,
             usePersonalization,
@@ -636,7 +681,7 @@ export default function Campaign() {
         }),
       })
       if (!res.ok) throw new Error('Save failed')
-      toast(`✅ Campaign scheduled for ${new Date(scheduledAt).toLocaleString()} — saved to Campaign History`, 'success')
+      toast(`✅ Scheduled for ${new Date(scheduledAt).toLocaleString()} — ${schedTargetIds.length} recipients. The server will send it; no page needs to stay open.`, 'success')
       setTimeout(() => navigate('/history'), 1500)
     } catch(err) {
       toast('Could not schedule: ' + err.message, 'error')
@@ -1524,6 +1569,26 @@ export default function Campaign() {
       )}
 
       {/* Rich-preview styles for the custom email preview panel */}
+      <SendPreview
+        open={!!preview} kind={preview || 'run'} busy={previewBusy}
+        onClose={() => setPreview(null)}
+        onConfirm={async (isTest) => {
+          setPreviewBusy(true)
+          try { if (preview === 'schedule') await doScheduleCampaign(isTest); else await doRunCampaign(isTest) }
+          finally { setPreviewBusy(false); setPreview(null) }
+        }}
+        campaignName={campaignName}
+        targets={preview ? getTargets() : []}
+        excluded={preview ? getExcluded() : []}
+        senderProfiles={activeProfiles.filter(p => selectedSenders.has(p.user || p.email || ''))}
+        senderName={cfg.sender} replyTo={cfg.replyTo}
+        mode={modeRef.current} customSubj={customSubjRef.current} customBody={preview ? htmlToPlain(customBodyHtmlRef.current) : ''} variants={variantsRef.current}
+        showInterested={showInterested} showNotInterested={showNotInterested}
+        attachmentNames={fileAttachments.filter(a => selectedAttachments.includes(a.id)).map(a => a.label)}
+        scheduleAt={scheduleTime ? new Date(scheduleTime).getTime() : Date.now()}
+        rate={cfg.rate} batch={cfg.batch} viewAs={viewAs} usePersonalization={usePersonalization}
+      />
+
       <style>{`
         .rich-preview p  { margin: 0 0 10px 0; }
         .rich-preview ul { margin: 0 0 10px 0; padding-left: 22px; list-style-type: disc; }

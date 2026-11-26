@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import CampaignReport, { TestBadge } from '../components/CampaignReport'
 import {
   BarChart2, TrendingUp, Mail, MousePointer, MessageSquare,
   AlertTriangle, UserX, RefreshCw, Clock, Calendar,
@@ -179,12 +180,20 @@ export default function Analytics() {
         </button>
       </div>
 
+      {/* Scope of the cards below — so the aggregate is never mistaken for one campaign */}
+      <div className="rounded-xl border border-indigo-200 bg-indigo-50 px-4 py-2.5 text-xs text-indigo-900">
+        <b>ALL CAMPAIGNS TOGETHER</b> — the six cards below add up {totals.campaignCount ?? campaigns.length} real campaign{(totals.campaignCount ?? campaigns.length) === 1 ? '' : 's'} (newest 50)
+        {totals.testCampaigns > 0 && <>; {totals.testCampaigns} internal test send{totals.testCampaigns === 1 ? ' is' : 's are'} listed in the table but <b>not</b> added in</>}.
+        For one campaign, open its row in the table — its own numbers are shown under its name.
+        <span className="block mt-0.5 text-indigo-700">"Sent" = accepted by the mail server (not proof of inbox delivery). "Opened" = an image load that was not a recognised scanner — of {fmt(totals.totalOpens)} loads, {fmt(totals.proxyOpens)} came through Gmail's image proxy; {fmt(totals.blockedOpens)} scanner hits were excluded. Confirmed human signals (replies, button presses, link clicks): <b>{fmt(totals.humanSignals)}</b>.</span>
+      </div>
+
       {/* Overall stat cards */}
       <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
-        <StatCard icon={Mail}          label="Total Sent"    value={fmt(totals.sent)}         color="#6366f1" />
-        <StatCard icon={TrendingUp}    label="Open Rate"     value={pct(overallOpenRate)}      sub={`${fmt(totals.uniqueOpens)} opened`}  color="#10b981" />
-        <StatCard icon={MousePointer}  label="Click Rate"    value={pct(overallClickRate)}     sub={`${fmt(totals.uniqueClicks)} clicked`} color="#f59e0b" />
-        <StatCard icon={MessageSquare} label="Reply Rate"    value={pct(overallReplyRate)}     sub={`${fmt(totals.replies)} replied`}     color="#3b82f6" />
+        <StatCard icon={Mail}          label="Accepted by mail server · all campaigns"    value={fmt(totals.sent)}  sub={`${fmt(totals.attempted)} attempts · ${fmt(totals.failed)} failed · ${fmt(totals.queued)} queued`} color="#6366f1" />
+        <StatCard icon={TrendingUp}    label="Open rate (estimate) · all campaigns"     value={pct(overallOpenRate)}      sub={`${fmt(totals.uniqueOpens)} recipients with an open`}  color="#10b981" />
+        <StatCard icon={MousePointer}  label="Click rate · all campaigns"    value={pct(overallClickRate)}     sub={`${fmt(totals.uniqueClicks)} clicked`} color="#f59e0b" />
+        <StatCard icon={MessageSquare} label="Reply rate · all campaigns"    value={pct(overallReplyRate)}     sub={`${fmt(totals.replies)} replied · ${fmt(totals.interested)} pressed Interested`}     color="#3b82f6" />
         <StatCard icon={AlertTriangle} label="Bounces"       value={fmt(totals.bounces)}       color="#ef4444" />
         <StatCard icon={UserX}         label="Unsubscribes"  value={fmt(totals.unsubscribes)}  color="#8b5cf6" />
       </div>
@@ -340,6 +349,7 @@ export default function Analytics() {
                           <span className="font-medium text-slate-800 truncate max-w-[180px]" title={c.name}>
                             {c.name}
                           </span>
+                          {c.isTest && <TestBadge />}
                           {expanded === c.id
                             ? <ChevronUp size={12} className="text-slate-400 flex-shrink-0" />
                             : <ChevronDown size={12} className="text-slate-400 flex-shrink-0" />}
@@ -362,6 +372,7 @@ export default function Analytics() {
                     {expanded === c.id && (
                       <tr key={c.id + '_exp'}>
                         <td colSpan={8} className="px-6 pb-4 pt-1 bg-slate-50">
+                          <div className="-mx-6 mb-2"><CampaignReport report={c} /></div>
                           <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mt-2">
                             <div className="bg-white rounded-xl p-3 border border-slate-200">
                               <p className="text-[10px] text-slate-400 font-medium uppercase tracking-wider">Unique Opens</p>

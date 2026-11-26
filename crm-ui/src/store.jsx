@@ -4,6 +4,10 @@ import { toast } from './components/ui'
 
 const CRMContext = createContext(null)
 
+// This browser tab's id. The server merges every save lead by lead (api/_leadstore.js) and uses the id
+// to tell "this tab's own earlier edit" from "changed somewhere else".
+const CLIENT_ID = 'tab_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10)
+
 const load = (key, fallback) => {
   try { return JSON.parse(localStorage.getItem(key)) || fallback } catch { return fallback }
 }
@@ -18,6 +22,11 @@ export function CRMProvider({ children }) {
   const [gmailStatus,setGmailStatus]= useState({ connected: false, email: null })
   const saveTimerRef = useRef(null)
   const saveWarnRef  = useRef(0)   // last time we told the user a save failed
+  // The lead-list revision this tab last LOADED. Sent with every save so the server knows which leads
+  // this tab has never seen (and must not delete). Only a load changes it — never a save.
+  const leadsRevRef  = useRef(Number(localStorage.getItem('crm_leads_rev')) || 0)
+  const reloadRef    = useRef(null)
+  const lastMergeReloadRef = useRef(0)
 
   // Admin "view as user" — stored in localStorage, never touches another user's localStorage cache
   const viewAsRef = useRef(localStorage.getItem('crm_viewAs') || '')
@@ -39,7 +48,7 @@ export function CRMProvider({ children }) {
     const res   = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
-      body: JSON.stringify(body),
+      body: JSON.stringify(body.leads !== undefined ? { ...body, baseRev: leadsRevRef.current, clientId: CLIENT_ID } : body),
     })
     if (!res.ok) {
       // The server now answers 500 when the database refused the write (it used to say "success").
@@ -51,6 +60,21 @@ export function CRMProvider({ children }) {
       }
       throw new Error(`save refused (HTTP ${res.status})`)
     }
+    // The server kept something this tab did not have: leads added elsewhere after this tab loaded
+    // (an import in another tab…), a newer version of a lead, or a deletion. Nothing was lost on the
+    // server; refresh this tab so the screen shows the real, current list.
+    const out = await res.json().catch(() => ({}))
+    const m = out.merge
+    if (m && (m.keptUnseen || m.keptNewer || m.droppedDeleted) && Date.now() - lastMergeReloadRef.current > 3000) {
+      lastMergeReloadRef.current = Date.now()
+      const parts = []
+      if (m.keptUnseen)     parts.push(`${m.keptUnseen} lead(s) added or changed elsewhere were kept`)
+      if (m.keptNewer)      parts.push(`${m.keptNewer} lead(s) had a newer version on the server — the newer one was kept`)
+      if (m.droppedDeleted) parts.push(`${m.droppedDeleted} lead(s) deleted elsewhere stayed deleted`)
+      toast(`This tab was out of date: ${parts.join('; ')}. Refreshing the list…`, 'info')
+      reloadRef.current && reloadRef.current()
+    }
+    return out
   }
 
   // Refs so push/save callbacks always read the LATEST state (avoids stale closure bug)
@@ -136,6 +160,8 @@ export function CRMProvider({ children }) {
 
       // Always overwrite from server — never fall back to localStorage.
       // localStorage is only the initial render cache; server is always authoritative.
+      if (typeof data.leadsRev === 'number') { leadsRevRef.current = data.leadsRev; try { localStorage.setItem('crm_leads_rev', String(data.leadsRev)) } catch { /* cache only */ } }
+      leadsRef.current = data.leads || []
       setLeads(data.leads    || [])
       setClients(data.clients || [])
       setDeals(data.deals    || [])
@@ -152,6 +178,8 @@ export function CRMProvider({ children }) {
       console.log('✅ Data loaded from database:', { leads: data.leads?.length || 0, clients: data.clients?.length || 0, deals: data.deals?.length || 0, viewAs: va || 'self' })
     } catch(e) { console.warn('❌ Database load failed:', e) }
   }, [])
+
+  reloadRef.current = loadFromRedis
 
   const checkGmailStatus = useCallback(async () => {
     try {

@@ -1,7 +1,21 @@
 import { useState, useEffect, useRef } from 'react'
 import { useCRM } from '../store'
-import { PageHeader, Empty, Btn, Card, toast } from '../components/ui'
-import { fmtDate, isSendable } from '../utils'
+import { PageHeader, Empty, Btn, Card, Modal, toast } from '../components/ui'
+import { fmtDate, isSendable, sendBlockReason } from '../utils'
+import CampaignReport, { TestBadge } from '../components/CampaignReport'
+
+// Why a run is paused, and exactly what Resume will do — shown on every paused run.
+function pauseInfo(sc) {
+  const why = sc?.pause_reason || (sc?.cap_pause ? 'cap' : sc?.batch_pause ? 'batch' : 'manual')
+  const n = sc?.pending_count || 0
+  switch (why) {
+    case 'cap':     return { icon: '🚫', why: 'Paused: the daily sending cap was reached (enforced by the server)', next: `The server continues the ${n} queued recipient(s) by itself 24 h after the pause. Resume becomes available then; it would do the same thing from this tab.` }
+    case 'senders': return { icon: '🔌', why: 'Paused: every sender account had a problem (expired Gmail login or wrong password)', next: `Nothing was lost. Fix the account in Settings, then Resume sends the ${n} queued recipient(s) from this tab.` }
+    case 'auth':    return { icon: '🔐', why: 'Paused: your CRM login expired during the run', next: `Nothing was lost. Resume sends the ${n} queued recipient(s) from this tab.` }
+    case 'batch':   return { icon: '📦', why: 'Paused: the batch finished', next: `Resume sends the next batch of the ${n} queued recipient(s) from this tab.` }
+    default:        return { icon: '⏸', why: 'Paused by hand (Pause button, or the tab was left)', next: `Resume sends the ${n} queued recipient(s) from this tab — keep it open.` }
+  }
+}
 import {
   History, ChevronDown, ChevronRight, Send, Eye, MousePointer,
   AlertCircle, Trash2, Calendar, Clock, Pencil, Check, Pause, Play, Zap,
@@ -248,6 +262,7 @@ function CampaignRow({ c, isScheduled, isPaused, isInterrupted, expanded, detail
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2 flex-wrap">
             <p className="text-sm font-bold text-slate-900 truncate">{c.name}</p>
+            {c.is_test && <TestBadge />}
             {isScheduled && c.status === 'SCHEDULED' && (
               <span className="flex items-center gap-1 text-[10px] font-bold bg-amber-100 text-amber-700 px-2 py-0.5 rounded-full whitespace-nowrap">
                 <Clock size={9}/> SCHEDULED
@@ -281,13 +296,16 @@ function CampaignRow({ c, isScheduled, isPaused, isInterrupted, expanded, detail
             </p>
           ) : isScheduled && !isPaused && scheduledDate ? (
             <p className="text-xs text-amber-700 font-medium mt-0.5">
-              🕐 Runs at {scheduledDate} · Target: {c.target} · Sender: {c.sender}
+              🕐 Runs at {scheduledDate} <b>on the server — no page needs to be open</b>
+              {Array.isArray(c.schedule_config?.targetIds) ? ` · ${c.schedule_config.targetIds.length} approved recipients · ${c.schedule_config.mode === 'custom' ? 'custom copy stored' : `${(c.schedule_config.variants || []).length} variant(s) stored`}` : ' · older schedule: target rule "' + c.target + '", first batch only'}
+              {' '}· Sender: {c.sender}
             </p>
           ) : isPaused ? (
             <p className="text-xs text-orange-700 font-medium mt-0.5">
-              {capPause ? '🚫 Daily limit hit — continues automatically tomorrow' : batchPause ? `📦 Batch done — ${pendingCount} leads still queued` : '⏸ Manually paused'}
+              {pauseInfo(c.schedule_config).icon} {pauseInfo(c.schedule_config).why}
               {pausedAt ? ` · ${new Date(pausedAt).toLocaleString('en-IN', { dateStyle:'short', timeStyle:'short' })}` : ''}
               {' '}· {c.target} · {c.sender}
+              <span className="block text-[11px] font-normal text-orange-600">{pauseInfo(c.schedule_config).next}</span>
             </p>
           ) : (
             <p className="text-xs text-slate-400">
@@ -356,7 +374,7 @@ function CampaignRow({ c, isScheduled, isPaused, isInterrupted, expanded, detail
         {(!isScheduled || isPaused || c.status === 'RUNNING') && (
           <div className="flex items-center gap-4 text-sm shrink-0">
             <div className="flex items-center gap-1.5 text-blue-600">
-              <Send size={13}/><span className="font-bold">{liveSent}</span><span className="text-slate-400 text-xs">sent</span>
+              <Send size={13}/><span className="font-bold">{liveSent}</span><span className="text-slate-400 text-xs" title="Accepted by the mail server — not proof of inbox delivery">accepted</span>
             </div>
             <div className="flex items-center gap-1.5 text-red-500">
               <AlertCircle size={13}/><span className="font-bold">{liveFailed}</span><span className="text-slate-400 text-xs">failed</span>
@@ -404,6 +422,8 @@ function CampaignRow({ c, isScheduled, isPaused, isInterrupted, expanded, detail
       {/* Expanded detail */}
       {isExpanded && detail && (
         <div className="border-t border-slate-100">
+          {/* This campaign's own numbers, named — never the aggregate of all campaigns */}
+          {!isScheduled && <CampaignReport campaignId={c.id} refreshKey={`${c.total_sent}|${c.total_failed}|${c.status}`} />}
 
           {/* Failed emails waiting for their automatic next-day retry */}
           {(() => {
@@ -642,6 +662,10 @@ export default function CampaignHistory() {
   const [editingCamp, setEditingCamp]     = useState(null)
   const [runnerState, setRunnerState]     = useState(campaignRunner.getState())
   const [resuming, setResuming]           = useState(null) // campaignId being resumed
+  // "Show me exactly who, then let me confirm" — used before Resume and Requeue. Resolves true/false.
+  const [listAsk, setListAsk]             = useState(null)
+  const askList = (opts) => new Promise(resolve => setListAsk({ ...opts, resolve }))
+  const answerList = (ok) => { if (listAsk) { listAsk.resolve(ok); setListAsk(null) } }
   const [requeueing, setRequeueing]       = useState(null) // campaignId being requeued
 
   // Refs for safe async callbacks
@@ -743,7 +767,30 @@ export default function CampaignHistory() {
     } catch(e) { toast('Could not delete campaign', 'error') }
   }
 
+  // Resume never starts on the click: first the exact list of remaining unsent recipients is shown.
   async function resumeCampaign(c) {
+    if (runnerState.status === 'RUNNING') { toast('A campaign is already running — wait for it to finish or pause it first', 'error'); return }
+    let pending
+    try {
+      const r = await fetch(`/api/crm?type=campaigns&id=${c.id}&pending=true${vaParam()}`, { headers: authHeader() })
+      if (!r.ok) throw new Error(`the server answered ${r.status}`)
+      pending = (await r.json()).pending_leads || []
+    } catch (e) { toast('Could not load the remaining recipients — not resuming: ' + e.message, 'error'); return }
+    if (!pending.length) { toast('No unsent recipients are left in this campaign — nothing to resume', 'info'); return }
+    const byId = new Map(leads.map(l => [String(l.id), l]))
+    const rows = pending.map(p => { const l = byId.get(String(p.lead_id)); const block = l ? sendBlockReason(l) : null
+      return { email: p.lead_email, name: p.lead_name, extra: p.lead_company, warn: block ? `will be skipped — ${block.label}` : '' } })
+    const info = c.status === 'PAUSED' ? pauseInfo(c.schedule_config) : { icon: '⚡', why: 'Interrupted: the tab that was sending it was closed or reloaded', next: '' }
+    const ok = await askList({
+      title: `Resume "${c.name}"?`,
+      intro: `${info.icon} ${info.why}. So far: ${c.total_sent || 0} accepted, ${c.total_failed || 0} failed. Resume sends the SAME email to the ${rows.length} recipient(s) below, from this tab (keep it open). Nobody who already got it is mailed again; the daily cap and all do-not-mail rules still apply.`,
+      rows, confirmLabel: `Resume — send to ${rows.filter(r => !r.warn).length} recipient(s)`,
+    })
+    if (!ok) return
+    return doResumeCampaign(c)
+  }
+
+  async function doResumeCampaign(c) {
     if (runnerState.status === 'RUNNING') {
       toast('A campaign is already running — wait for it to finish or pause it first', 'error')
       return
@@ -837,7 +884,12 @@ export default function CampaignHistory() {
       }
 
       const groupLabel = filterVal ? `"${filterVal}"` : tgt
-      if (!confirm(`Found ${unsent.length} leads in the ${groupLabel} group that were never sent to.\n\nThe ${alreadySet.size} already-sent leads will be skipped.\n\nRequeue ${unsent.length} leads into this campaign and mark it PAUSED so you can Resume?`)) {
+      if (!(await askList({
+        title: `Requeue unsent leads into "${c.name}"?`,
+        intro: `These ${unsent.length} lead(s) match the campaign's audience (${groupLabel}) and were never queued for it. Requeue ADDS them to the campaign and sets it to PAUSED — nothing is sent yet. Pressing Resume afterwards sends them the campaign's email. The ${alreadySet.size} lead(s) already in the campaign are not touched.`,
+        rows: unsent.map(l => ({ email: l.email, name: l.name, extra: l.group || 'Default', warn: '' })),
+        confirmLabel: `Requeue ${unsent.length} lead(s) (does not send yet)`,
+      }))) {
         setRequeueing(null)
         return
       }
@@ -1077,6 +1129,25 @@ export default function CampaignHistory() {
           }}
         />
       )}
+
+      {/* Exact-recipient confirmation (Resume / Requeue) */}
+      <Modal open={!!listAsk} onClose={() => answerList(false)} title={listAsk?.title || ''} width="max-w-2xl">
+        {listAsk && (<>
+          <p className="text-sm text-slate-700 mb-3">{listAsk.intro}</p>
+          <div className="border border-slate-200 rounded-lg max-h-[45vh] overflow-y-auto">
+            <table className="w-full text-xs">
+              <thead><tr className="bg-slate-50 border-b border-slate-200 sticky top-0"><th className="px-3 py-2 text-left">#</th><th className="px-3 py-2 text-left">Email</th><th className="px-3 py-2 text-left">Name</th><th className="px-3 py-2 text-left">Company / group</th><th className="px-3 py-2 text-left"></th></tr></thead>
+              <tbody>{listAsk.rows.map((r, i) => (
+                <tr key={i} className={`border-b border-slate-100 ${r.warn ? 'bg-red-50/60' : ''}`}><td className="px-3 py-1.5 text-slate-400">{i + 1}</td><td className="px-3 py-1.5 font-mono">{r.email}</td><td className="px-3 py-1.5">{r.name || '—'}</td><td className="px-3 py-1.5 text-slate-500">{r.extra || '—'}</td><td className="px-3 py-1.5 text-red-600">{r.warn}</td></tr>
+              ))}</tbody>
+            </table>
+          </div>
+          <div className="flex justify-end gap-2 mt-4">
+            <Btn variant="secondary" onClick={() => answerList(false)}>Cancel — do nothing</Btn>
+            <Btn variant="primary" onClick={() => answerList(true)}>{listAsk.confirmLabel}</Btn>
+          </div>
+        </>)}
+      </Modal>
 
       {/* Email Detail Modal */}
       {viewingEmail && (

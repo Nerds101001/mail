@@ -157,7 +157,7 @@ async function _sendOne(lead, subject, body, profile, campaignId, config) {
     // Token lets the server attach this user's uploaded signature (see api/_signature.js)
     const res  = await fetch(endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${localStorage.getItem('crm_token') || ''}` }, body: JSON.stringify(payload) })
     const data = await res.json().catch(() => ({}))
-    if (data.rateLimited) return { ok: false, rateLimited: true }
+    if (data.rateLimited) return { ok: false, rateLimited: true, capReached: !!data.capReached, reason: data.reason, resetAt: data.resetAt }
     if (data.bounced)     return { ok: false, bounced: true, reason: data.reason }
     if (data.skipped)     return { ok: false, skipped: true, reason: data.reason, detail: data.detail }
     if (res.ok)           return { ok: true }
@@ -285,6 +285,8 @@ async function _handlePause(fromIndex, config, reason) {
       paused_at:     _state.pausedAt,
       pending_count: pendingCount,
       cap_pause:     reason === 'cap',
+      pause_reason:  reason,          // manual | cap | senders | auth — shown on the paused run in Campaign History
+      pause_note:    msg,
       resume_config: {
         senderProfiles:     config.senderProfiles,
         variants:           config.variants,
@@ -370,9 +372,13 @@ export async function start(config) {
 
   let i = 0
   let batchNum = 1
+  let lastBoundary = -1   // the batch boundary already announced (the same lead can come round again after a cap switch)
   while (i < config.targets.length) {
     // ── Batch limit reached ──
-    if (config.batchSize && i > 0 && i % actualBatchSize === 0) {
+    // Once per boundary only: when a sender hit its cap on the first lead of a batch, `continue` came
+    // back here with the same i, cleared the exhausted list and tried the capped sender again — forever.
+    if (config.batchSize && i > 0 && i % actualBatchSize === 0 && i !== lastBoundary) {
+      lastBoundary = i
       _addLog(`✅ Batch #${batchNum} complete (${actualBatchSize} sent). Auto-resuming batch #${batchNum + 1} in 2 seconds...`, 'success')
       batchNum++
       _notify()
@@ -411,7 +417,7 @@ export async function start(config) {
 
     // ── Sender hit its daily limit — mark exhausted, retry same lead ──
     if (result.rateLimited) {
-      _addLog(`🚫 ${profile.name} hit daily limit — switching to next sender`, 'warn')
+      _addLog(result.capReached ? `🚫 ${result.reason || profile.name + ' reached its daily cap'} (enforced by the server) — switching to next sender` : `🚫 ${profile.name} hit daily limit — switching to next sender`, 'warn')
       exhaustedProfiles.add(profile.id)
       _notify()
       continue

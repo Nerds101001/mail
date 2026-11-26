@@ -450,8 +450,10 @@ async function autoUpdateStage(leadId, campaignId, opens, isClick, sql) {
     }
     if (next === cur) return null;
 
-    const updated = leads.map(l => l.id === leadId ? { ...l, pipelineStage: next } : l);
-    await sql`UPDATE kv_store SET value = ${JSON.stringify(updated)} WHERE key = ${lKey}`.catch(() => {});
+    // Locked single-lead update (see _leadstore.js). This used to write back the whole list read a
+    // moment earlier, erasing any save/import that landed in between. Stage rule unchanged.
+    const pr = await require("./_leadstore").patchLeadById(lKey, leadId, l => (l.pipelineStage || 'COLD') === cur ? { ...l, pipelineStage: next } : l).catch(() => null);
+    if (!pr || !pr.written) return null;
     console.log(`🔄 [AUTO-STAGE] ${leadId}: ${cur} → ${next}`);
 
     // ── Auto follow-up task when lead goes HOT ───────────────────────────

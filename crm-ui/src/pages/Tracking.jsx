@@ -141,7 +141,11 @@ export default function Tracking() {
   })
 
   // ── Stats ─────────────────────────────────────────────────────────────────
-  const totalSent     = filtered.filter(s => !['failed','FAILED','skipped','SKIPPED'].includes(s.status)).length
+  // "Sent" = accepted by the mail server. Queued (PENDING/QUEUED), failed, bounced and skipped rows are NOT sent.
+  const totalSent     = filtered.filter(s => ['SENT','sent','REPLIED','replied'].includes(s.status)).length
+  const totalQueued   = filtered.filter(s => ['PENDING','QUEUED'].includes(s.status)).length
+  const totalFailed   = filtered.filter(s => ['FAILED','failed','BOUNCED','bounced'].includes(s.status)).length
+  const scopeName     = campFilter ? (campaigns.find(c => String(c.id) === String(campFilter))?.name || 'the selected campaign') : null
   const uniqueOpeners = new Set(filtered.filter(s => (s.opens||0) > 0).map(s => s.lead_id)).size
   const totalOpens    = filtered.reduce((n, s) => n + (s.opens  || 0), 0)
   const totalClicks   = filtered.reduce((n, s) => n + (s.clicks || 0), 0)
@@ -173,9 +177,15 @@ export default function Tracking() {
       {lastSync && <div className="mb-3 text-xs text-slate-400">Last synced: {lastSync}</div>}
 
       {/* Summary Stats */}
+      {/* Scope of the numbers below — one campaign, or all of them */}
+      <div className={`mb-3 rounded-lg border px-4 py-2 text-xs ${scopeName ? 'bg-emerald-50 border-emerald-200 text-emerald-900' : 'bg-indigo-50 border-indigo-200 text-indigo-900'}`}>
+        {scopeName ? <>Numbers below are for ONE campaign: <b>{scopeName}</b></> : <><b>ALL CAMPAIGNS TOGETHER</b> — pick a campaign in the filter to see only its numbers</>}
+        {(dateFrom || dateTo || statusFilter || search) ? ' · further narrowed by the filters below' : ''}.
+        {' '}Opens are image loads with scanner hits removed — an estimate, not confirmed reads.{sends.length >= 1000 ? ' Showing the newest 1,000 rows only.' : ''}
+      </div>
       <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 sm:gap-3 mb-5">
         <StatCard label="Campaigns"    value={campaigns.length}  icon={Filter}        color="slate" />
-        <StatCard label="Emails Sent"  value={totalSent}         icon={Send}          color="blue" />
+        <StatCard label="Accepted by mail server"  value={totalSent} sub={`${totalFailed} failed/bounced · ${totalQueued} queued`} icon={Send} color="blue" />
         <StatCard label="Unique Opens" value={uniqueOpeners}     sub={totalSent ? Math.round(uniqueOpeners/totalSent*100)+'% rate':''} icon={Eye} color="emerald" />
         <StatCard label="Total Opens"  value={totalOpens}        icon={Eye}           color="blue" />
         <StatCard label="Clicks"       value={totalClicks}       sub={totalSent ? Math.round(totalClicks/totalSent*100)+'% CTR':''} icon={MousePointer} color="amber" />

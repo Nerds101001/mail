@@ -16,6 +16,7 @@
 // every user, every sending route).
 
 const { getSql } = require("./_db");
+const leadstore = require("./_leadstore");
 
 const norm = e => String(e || "").trim().toLowerCase();
 
@@ -88,16 +89,10 @@ function ensureOptOutTable() {
 }
 
 // ── CRM lead stores (kv crm:leads / crm:leads:<userId>) ──────────────────────────────────────────
+// fn(leads, key) → a new array to store, or null. Runs with the list locked (see _leadstore.js), so an
+// opt-out can never overwrite — or be overwritten by — a save that happens at the same moment.
 async function eachLeadStore(sql, fn) {
-  const rows = await sql`SELECT key, value FROM kv_store WHERE key LIKE 'crm:leads%'`;
-  let changedStores = 0;
-  for (const r of rows) {
-    let arr; try { arr = JSON.parse(r.value); } catch { continue; }
-    if (!Array.isArray(arr)) continue;
-    const out = fn(arr, r.key);
-    if (out) { await sql`UPDATE kv_store SET value = ${JSON.stringify(out)} WHERE key = ${r.key}`; changedStores++; }
-  }
-  return changedStores;
+  return leadstore.mutateAll((arr, key) => fn(arr, key));
 }
 const ownerOfKey = key => (key === "crm:leads" ? "admin" : key.slice("crm:leads:".length));
 

@@ -3,7 +3,8 @@
 // We NEVER touch: simple_tracking, tracking_events, tracking columns in campaign_leads.
 
 const { getSql }   = require('./_db');
-const { optOut }   = require('./_optout');
+const { optOut, isOptedOut } = require('./_optout');
+const leadstore    = require('./_leadstore');
 const { confirmPage, donePage, errorPage } = require('./_optoutPages');
 
 // ── Find a lead across ALL user namespaces ────────────────────────────────────
@@ -100,22 +101,24 @@ module.exports = async (req, res) => {
 
     // ── INTERESTED → stage moves to DEMO ─────────────────────────────────────
     if (action === 'demo') {
+      // Someone who has opted out stays opted out: an older "Interested" link must not record interest
+      // (or move them to DEMO). They get a plain page telling them how to get back in touch.
+      const fl = found && found.lead;
+      if (fl && (fl.status === 'UNSUBSCRIBED' || fl.pipelineStage === 'UNSUBSCRIBED' || (fl.email && await isOptedOut(fl.email).catch(() => false)))) {
+        return res.send(donePage({ title: 'You are unsubscribed', icon: '✉️', heading: 'You are currently unsubscribed', text: 'We are not sending you emails. If you would like to hear from us again, just reply to the email and we will be in touch.' }));
+      }
       if (found) {
         const { lead, leads, lKey } = found;
 
         // Only update pipelineStage — do NOT touch opens, clicks, status, or any tracking field
-        const updatedLeads = leads.map(l =>
-          l.id === leadId
-            ? {
-                ...l,
-                pipelineStage: 'DEMO',
-                // Append a note so there's a human-readable audit trail
-                notes: (l.notes || '') + `\n[${new Date().toISOString()}] Clicked "Interested" via campaign email`,
-              }
-            : l
-        );
-
-        await sql`UPDATE kv_store SET value = ${JSON.stringify(updatedLeads)} WHERE key = ${lKey}`.catch(() => {});
+        // (locked single-lead update — see _leadstore.js — so it cannot erase a save made at the same moment;
+        //  an opted-out lead is left alone: an old "Interested" link must not move it to DEMO)
+        await leadstore.patchLeadById(lKey, leadId, l => (l.status === 'UNSUBSCRIBED' || l.pipelineStage === 'UNSUBSCRIBED') ? l : ({
+          ...l,
+          pipelineStage: 'DEMO',
+          // Append a note so there's a human-readable audit trail
+          notes: (l.notes || '') + `\n[${new Date().toISOString()}] Clicked "Interested" via campaign email`,
+        })).catch(e => console.warn('[Interest] lead update failed:', e.message));
         console.log(`[Interest] ✅ Lead ${leadId} stage → DEMO  (key: ${lKey})`);
       } else {
         console.warn(`[Interest] ⚠️  Lead ${leadId} not found in any namespace — skipping kv update`);

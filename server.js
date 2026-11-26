@@ -58,6 +58,7 @@ const unsubscribe = safe(require("./api/unsubscribe"));
 const interest    = safe(require("./api/interest"));
 const dbCheck     = safe(require("./api/db-check"));
 const calls       = safe(require("./api/calls"));
+const data        = safe(require("./api/data"));
 
 // Helper: merge extra query params before handing off to a handler
 function withQuery(handler, params) {
@@ -125,6 +126,9 @@ app.all("/api/interest", interest);
 // AI voice calls (Retell). /api/retell-webhook is the public URL to paste into the Retell dashboard.
 app.all("/api/calls",          calls);
 app.post("/api/retell-webhook", withQuery(calls, { type: "webhook" }));
+
+// Holds, exclusion report, search, complete exports, daily allowance, saved views
+app.all("/api/data", data);
 
 // DB diagnostic (temporary)
 app.all("/api/db-check", dbCheck);
@@ -205,6 +209,22 @@ setTimeout(() => {
   autoDrip();
   setInterval(autoDrip, 15 * 60 * 1000);
 }, 60 * 1000);
+
+// ── Scheduled campaigns run on the SERVER ────────────────────────────────────
+// Every minute the server starts any campaign whose scheduled time has come. Before this, a
+// schedule only fired while somebody had the Campaign History page open in a browser.
+function autoRunScheduled() {
+  const fakeReq = { method: "POST", query: { type: "run-scheduled" }, headers: { authorization: "" }, body: {} };
+  const fakeRes = {
+    json: (d) => { if (d && d.ran) console.log(`⏰ [SCHEDULED] ran ${d.ran} campaign(s):`, JSON.stringify((d.results || []).map(r => ({ name: r.name, status: r.status, sent: r.sent, failed: r.failed, skipped: r.skipped, queued: r.queued || 0 })))); },
+    status: () => ({ json: (d) => { if (d && d.error) console.error("⏰ [SCHEDULED] error:", d.error); }, end: () => {} }),
+  };
+  Promise.resolve(ops(fakeReq, fakeRes)).catch(err => console.error("⏰ [SCHEDULED] job error:", err.message));
+}
+setTimeout(() => { autoRunScheduled(); setInterval(autoRunScheduled, 60 * 1000); }, 45 * 1000);
+
+// Daily-cap bookkeeping: drop slot rows older than 3 days (see api/_sendcap.js)
+setInterval(() => { require("./api/_sendcap").prune().catch(() => {}); }, 6 * 60 * 60 * 1000);
 
 // ── Next-day retry of failed emails + auto-continue after a daily limit ───────
 // Every 15 minutes (business hours IST only — enforced inside the job). A failed email is

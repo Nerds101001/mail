@@ -350,7 +350,7 @@ export default function Pipeline() {
       await fetch('/api/crm?type=save' + vaQ, {   // vaQ: save into the account whose data is on screen
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token()}` },
-        body: JSON.stringify({ leads, clients: updatedClients, deals: updatedDeals, profiles, settings, activity: newActivity }),
+        body: JSON.stringify({ clients: updatedClients, deals: updatedDeals, activity: newActivity }),   // not the lead list (saved by applyStage below)
       })
     } catch (e) { console.warn('deal save failed', e) }
     applyStage(dealLead.id, 'WON')

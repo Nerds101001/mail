@@ -5,6 +5,8 @@ const { pickSignature, resolveSignatureUser, placeSignature, signatureBlock, str
 const { classifySmtpError } = require("./_sendErrors");
 const { isOptedOut } = require("./_optout");
 const { hasFailedBefore } = require("./_sendable");
+const { holdOn } = require("./_suppression");
+const sendcap = require("./_sendcap");
 
 // ─── Fetch real file data from Postgres for MIME attachments ────────────────
 async function fetchAttachmentData(attachments) {
@@ -101,6 +103,7 @@ module.exports = async (req, res) => {
   if (!leadId || !to || !subject || !body || !smtpConfig)
     return res.status(400).json({ error: "Missing required fields: leadId, to, subject, body, smtpConfig" });
 
+  let slotId = null;   // daily-cap slot taken for this send (see _sendcap.js)
   try {
     // Hard unsubscribe check
     // Opt-out check (case-insensitive, one shared table — see _optout.js). If the check itself
@@ -114,6 +117,9 @@ module.exports = async (req, res) => {
     if (optedOut) return res.status(200).json({ success: false, skipped: true, reason: "UNSUBSCRIBED" });
     const failedBefore = await hasFailedBefore(to).catch(e => { console.warn("send-smtp: failed-history check skipped:", e.message); return false; });
     if (failedBefore) return res.status(200).json({ success: false, skipped: true, reason: "FAILED_BEFORE", detail: `An earlier email to this address ${failedBefore === "BOUNCED" ? "bounced" : "failed"} — not sent again` });
+
+    const hold = await holdOn(to).catch(e => { console.warn("send-smtp: hold check skipped:", e.message); return null; });
+    if (hold) return res.status(200).json({ success: false, skipped: true, reason: hold.type === "closure" ? "HOLD_CLOSURE" : "HOLD_CONVERSATION", detail: `${hold.type === "closure" ? "Closure hold" : "Active-conversation hold"}${hold.reason ? " — " + hold.reason : ""}` });
 
     const { host, port, user, pass, secure } = smtpConfig;
     const msgId    =`<${Date.now()}.${Math.random().toString(36).slice(2)}@${host}>`;
@@ -139,6 +145,19 @@ module.exports = async (req, res) => {
 
     // 10-second guard: store send timestamp before handing off to SMTP.
     // trackOpen() in _redis.js rejects any pixel hit within 10s of this value.
+    // DAILY CAP — enforced on the server for every caller (see _sendcap.js).
+    let slot;
+    try { slot = await sendcap.reserve({ sender: user, type: "smtp", leadId, campaignId }); }
+    catch (e) {
+      console.error("send-smtp: daily-cap check failed — not sending:", e.message);
+      return res.status(503).json({ success: false, error: "Could not check the daily sending cap — email not sent", reason: "Daily-cap check unavailable", kind: "transient" });
+    }
+    if (!slot.ok) {
+      console.warn(`send-smtp: daily cap reached for ${user} (${slot.used}/${slot.cap}) — not sent`);
+      return res.json({ success: false, rateLimited: true, capReached: true, used: slot.used, cap: slot.cap, resetAt: slot.resetAt, reason: `Daily cap reached for ${user}: ${slot.used} of ${slot.cap} sent in the last 24 hours` });
+    }
+    slotId = slot.id;
+
     const fhKey = `email:first-hit:${leadId}:${campaignId || 'direct'}`;
     await set(fhKey, String(Date.now()), 7 * 24 * 3600).catch(() => {});
 
@@ -163,9 +182,12 @@ module.exports = async (req, res) => {
       })),
     });
 
+    await sendcap.confirm(slotId);
     res.json({ success: true, messageId: info.messageId });
   } catch (err) {
     console.error("send-smtp error:", err.message);
+    // Give the cap slot back only when nothing can have been sent; an unknown outcome keeps it used.
+    if (slotId) { if ((err.responseCode || 0) < 400 && classifySmtpError(err) === "unknown") await sendcap.confirm(slotId, "unknown"); else await sendcap.release(slotId); }
 
     const msg  = err.message || ''
     const code = err.responseCode || 0

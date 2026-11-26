@@ -18,7 +18,7 @@ const crypto = require("crypto");
 const { getSql } = require("./_db");
 const { sessionUserId } = require("./_signature");
 const { optOut, isOptedOut } = require("./_optout");
-const { strictGet, strictSet } = require("./_redis");
+const leadstore = require("./_leadstore");
 
 const API = "https://api.retellai.com";
 const cfg = () => ({
@@ -90,14 +90,9 @@ async function findLead(sql, leadId) {
   return null;
 }
 
-// Change one lead inside its list (read-modify-write guarded by strictGet so a DB hiccup can't wipe it).
+// Change one lead inside its list (locked — see _leadstore.js).
 async function patchLead(key, leadId, fn) {
-  const arr = await strictGet(key, []);
-  if (!Array.isArray(arr)) return false;
-  let hit = false;
-  const out = arr.map(l => { if (l && l.id === leadId) { hit = true; return fn(l); } return l; });
-  if (hit) await strictSet(key, out);
-  return hit;
+  return (await leadstore.patchLeadById(key, leadId, fn)).found;
 }
 
 // ── Retell HTTP ──────────────────────────────────────────────────────────────────────────────────

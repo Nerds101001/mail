@@ -242,7 +242,7 @@ async function runRetryJob(opts = {}) {
         }
         budget--;
         const sender = r.profile ? profileKey(r.profile) : "";
-        const retryAt = (r.outcome === "FAILED" && r.kind === "transient") ? nextRetryAt(now) : null;
+        const retryAt = null;   // owner's rule: a failed address is never mailed again (see _sendable.js)
         const finalStatus = r.outcome;              // SENT | SKIPPED | BOUNCED | FAILED
         await sql`UPDATE campaign_leads SET status=${finalStatus}, subject=${c.subject}, body=${c.body}, sent_at=${now}, variant_index=${c.variantIndex},
                     failure_reason=${finalStatus === "SENT" ? null : String(r.reason || "").slice(0, 500) || null}, sender_email=${sender || null},

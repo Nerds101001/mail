@@ -4,6 +4,8 @@ const { pickSignature, resolveSignatureUser, placeSignature, signatureBlock, str
 const { classifyGmailApiError, classifyGmailThrown } = require("./_sendErrors");
 const { isOptedOut } = require("./_optout");
 const { hasFailedBefore } = require("./_sendable");
+const { holdOn } = require("./_suppression");
+const sendcap = require("./_sendcap");
 
 // ─── Token refresh with better error handling ────────────────────────────────────
 async function getValidAccessToken(accountEmail = null) {
@@ -266,6 +268,7 @@ module.exports = async (req, res) => {
   if (!leadId || !to || !subject || !body)
     return res.status(400).json({ error: "Missing required fields: leadId, to, subject, body" });
 
+  let slotId = null;   // daily-cap slot taken for this send (see _sendcap.js)
   try {
     // Opt-out check (case-insensitive, one shared table — see _optout.js). If the check itself
     // can't be made we do NOT send: better a delayed email than one to someone who opted out.
@@ -279,6 +282,10 @@ module.exports = async (req, res) => {
     // Never again to an address whose e-mail once FAILED or BOUNCED (owner's rule — see _sendable.js).
     const failedBefore = await hasFailedBefore(to).catch(e => { console.warn("send-email: failed-history check skipped:", e.message); return false; });
     if (failedBefore) return res.status(200).json({ success: false, skipped: true, reason: "FAILED_BEFORE", detail: `An earlier email to this address ${failedBefore === "BOUNCED" ? "bounced" : "failed"} — not sent again` });
+
+    // Closure / active-conversation hold (see _suppression.js) — a held address is never mailed.
+    const hold = await holdOn(to).catch(e => { console.warn("send-email: hold check skipped:", e.message); return null; });
+    if (hold) return res.status(200).json({ success: false, skipped: true, reason: hold.type === "closure" ? "HOLD_CLOSURE" : "HOLD_CONVERSATION", detail: `${hold.type === "closure" ? "Closure hold" : "Active-conversation hold"}${hold.reason ? " — " + hold.reason : ""}` });
 
     // Use per-account token if gmailUser specified (multi-Gmail round-robin)
     const accessToken  = await getValidAccessToken(gmailUser || null);
@@ -300,6 +307,20 @@ module.exports = async (req, res) => {
     // 10-second guard: store send timestamp before handing off to Gmail API.
     // trackOpen() in _redis.js rejects any pixel hit within 10s of this value.
     // TTL = 7 days — covers any delayed delivery; expires safely on its own.
+    // DAILY CAP — enforced here, on the server, for every caller (see _sendcap.js). The slot is
+    // taken BEFORE the message is handed to Gmail, so parallel requests cannot overshoot.
+    let slot;
+    try { slot = await sendcap.reserve({ sender: gmailAccount, type: "gmail", leadId, campaignId }); }
+    catch (e) {
+      console.error("send-email: daily-cap check failed — not sending:", e.message);
+      return res.status(503).json({ success: false, error: "Could not check the daily sending cap — email not sent", reason: "Daily-cap check unavailable", kind: "transient" });
+    }
+    if (!slot.ok) {
+      console.warn(`send-email: daily cap reached for ${gmailAccount} (${slot.used}/${slot.cap}) — not sent`);
+      return res.json({ success: false, rateLimited: true, capReached: true, used: slot.used, cap: slot.cap, resetAt: slot.resetAt, reason: `Daily cap reached for ${gmailAccount}: ${slot.used} of ${slot.cap} sent in the last 24 hours` });
+    }
+    slotId = slot.id;
+
     const fhKey = `email:first-hit:${leadId}:${campaignId || 'direct'}`;
     await set(fhKey, String(Date.now()), 7 * 24 * 3600).catch(() => {});
 
@@ -311,6 +332,7 @@ module.exports = async (req, res) => {
 
     // Catch rate-limiting BEFORE parsing as a generic error
     if (sendRes.status === 429) {
+      await sendcap.release(slotId); slotId = null;   // Gmail refused it → the slot was not used
       const rl = await sendRes.json().catch(() => ({}))
       const reason = rl.error?.message || 'Gmail daily sending quota exceeded'
       console.warn("send-email: Gmail rate limited —", reason)
@@ -319,6 +341,7 @@ module.exports = async (req, res) => {
 
     const result = await sendRes.json();
     if (result.error) {
+      await sendcap.release(slotId); slotId = null;   // Gmail answered with an error → nothing was sent
       const gmailMsg  = result.error.message || 'Gmail send failed'
       const gmailCode = result.error.code || 0
       // Quota / rate-limit errors from the Gmail API
@@ -337,9 +360,12 @@ module.exports = async (req, res) => {
       return res.status(500).json({ error: gmailMsg, reason: gmailMsg, kind })
     }
 
+    await sendcap.confirm(slotId);
     res.json({ success: true, messageId: result.id });
   } catch (err) {
     console.error("send-email error:", err.message);
+    // Give the slot back only when nothing can have been sent; an unknown outcome keeps it used.
+    if (slotId) { if (classifyGmailThrown(err.message) === "unknown") await sendcap.confirm(slotId, "unknown"); else await sendcap.release(slotId); }
     res.status(500).json({ error: err.message, reason: err.message, kind: classifyGmailThrown(err.message) });
   }
 };

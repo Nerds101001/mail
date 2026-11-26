@@ -7,6 +7,24 @@ const { getSql } = require("./_db");
 const { ensureRetryColumns } = require("./_retry");
 const { applyOptOuts, registerManualOptOuts } = require("./_optout");
 const { applyFailedOverlay } = require("./_sendable");
+const leadstore = require("./_leadstore");
+const { applySuppressionOverlay } = require("./_suppression");
+const sendcap = require("./_sendcap");
+
+// Fields only the server sets on a lead (a browser copy can never change or drop them):
+//   originalGroup   the batch/group the lead was first put in (kept when it is moved later)
+//   groupChangedAt  when it last moved to another group
+//   createdAt       when it was first stored
+function stampLead(L, cur, nowIso) {
+  if (!cur) return { ...L, originalGroup: L.originalGroup != null ? L.originalGroup : (L.group || ""), createdAt: L.createdAt || nowIso };
+  const out = { ...L };
+  for (const k of ["originalGroup", "groupChangedAt", "createdAt"]) { if (cur[k] !== undefined) out[k] = cur[k]; else delete out[k]; }
+  if ((L.group || "") !== (cur.group || "")) {
+    if (out.originalGroup === undefined) out.originalGroup = cur.group || "";
+    out.groupChangedAt = nowIso;
+  }
+  return out;
+}
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 // safeGet/safeSet swallow database errors: fine for display-only reads, NOT for anything that
@@ -91,8 +109,11 @@ module.exports = async (req, res) => {
   if (type === "load" && req.method === "GET") {
     // Strict reads: if the database fails we answer 500 (the UI then keeps what it already shows).
     // Answering "empty lists" would let the UI auto-save those empties over the real data.
-    let leadsRaw, settings, activity, clients, deals, apikey, profiles;
+    let leadsRaw, settings, activity, clients, deals, apikey, profiles, leadsRev;
     try {
+      // Revision BEFORE the list: if a write lands in between, this tab only believes it is older
+      // than it is — the safe direction for the merge on save (see _leadstore.js).
+      leadsRev = await leadstore.getRev(ns("crm:leads", userId));
       [leadsRaw, settings, activity, clients, deals, apikey, profiles] = await Promise.all([
         strictGet(ns("crm:leads", userId), []),
         strictGet("crm:settings", {}),           // settings are global
@@ -155,6 +176,10 @@ module.exports = async (req, res) => {
     // Addresses whose e-mail once failed/bounced show FAILED/BOUNCED (never mailed again — _sendable.js).
     try { leads = (await applyFailedOverlay(leads)).leads; }
     catch (e) { console.warn('⚠ [CRM LOAD] failed-send overlay skipped:', e.message); }
+    // One flag per reason an address must not be mailed (opt-out / bounce / failed / closure hold /
+    // active conversation) → lead.suppression, shown as badges everywhere (see _suppression.js).
+    try { leads = (await applySuppressionOverlay(leads)).leads; }
+    catch (e) { console.warn('⚠ [CRM LOAD] suppression overlay skipped:', e.message); }
 
     // ── Data cleanup (name + company) ────────────────────────────────────
     // Fixes leads stored before the enrichLead guards were added.
@@ -176,7 +201,7 @@ module.exports = async (req, res) => {
     ]);
 
     let leadsDirty = false;
-    leads = leads.map(l => {
+    const cleanLead = l => {
       if (!l || typeof l !== 'object') return l;
       // a null / non-text name, company or email must not crash the whole load
       let name    = typeof l.name    === 'string' ? l.name    : '';
@@ -201,14 +226,17 @@ module.exports = async (req, res) => {
 
       if (changed) { leadsDirty = true; return { ...l, name, company }; }
       return l;
-    });
+    };
+    leads = leads.map(cleanLead);
 
     if (leadsDirty) {
-      await safeSet(ns("crm:leads", userId), leads);
+      // persist the clean-up on the CURRENT stored list, under the lock — never write this request's
+      // (already slightly old) copy back over it
+      await leadstore.mutate(ns("crm:leads", userId), cur => cur.map(cleanLead)).catch(e => console.warn('⚠ [CRM LOAD] clean-up not saved:', e.message));
       console.log(`✅ [CRM LOAD] Cleaned bad names/companies for user ${userId}`);
     }
 
-    return res.json({ leads, profiles, settings: mergedSettings, activity, clients, deals });
+    return res.json({ leads, leadsRev, profiles, settings: mergedSettings, activity, clients, deals });
   }
 
   // ── LEADS BY IDs (used by campaignRunner resume to re-hydrate compact checkpoints) ──
@@ -279,13 +307,27 @@ module.exports = async (req, res) => {
         const f = await applyFailedOverlay(leadsToStore);
         leadsToStore = f.leads;
         if (f.changed) console.log(`✗ [FAILED] kept ${f.changed} failed/bounced address(es) blocked in a save from user=${userId}`);
+        leadsToStore = (await applySuppressionOverlay(leadsToStore)).leads;
       } catch (e) { console.warn('⚠ [CRM SAVE] opt-out overlay skipped:', e.message); }
     }
+
+    // LEADS ARE MERGED, NOT REPLACED (see _leadstore.js). The tab says which list revision it loaded
+    // (baseRev) and who it is (clientId). A lead added or changed after that — an import in another
+    // tab, a stage change by the server, an opt-out — is kept; the tab's own edits are applied.
+    let merge = null;
+    if (leads !== undefined) {
+      if (!Array.isArray(leadsToStore)) return res.status(400).json({ success: false, error: 'leads must be a list' });
+      const nowIso = new Date().toISOString();
+      try { merge = await leadstore.mergeClientSave(ns("crm:leads", userId), leadsToStore, req.body.baseRev, req.body.clientId, (L, cur) => stampLead(L, cur, nowIso)); }
+      catch (e) { return dbFail(res, e); }
+      if (merge.keptNewer || merge.keptUnseen || merge.droppedDeleted)
+        console.log(`🔀 [LEADS MERGE] user=${userId} kept ${merge.keptUnseen} lead(s) this tab never saw, ${merge.keptNewer} newer version(s), ${merge.droppedDeleted} already-deleted; applied +${merge.added} ~${merge.updated} -${merge.removed}`);
+    }
+    if (profiles !== undefined) sendcap.forgetCaps();   // a changed "max emails per day" applies at once
 
     // Strict writes: if any write fails the caller gets a 500 (it used to get {success:true}).
     try {
       await Promise.all([
-        leads    !== undefined ? strictSet(ns("crm:leads",    userId), leadsToStore) : null,
         profiles !== undefined ? strictSet(ns("crm:profiles", userId), sanitizeProfiles(profiles)) : null, // per-user
         settings !== undefined ? strictSet("crm:settings", (({openaiKey,...s})=>s)(settings||{})) : null,
         settings?.openaiKey    ? strictSet("crm:apikey", settings.openaiKey) : null,
@@ -294,7 +336,7 @@ module.exports = async (req, res) => {
         deals    !== undefined ? strictSet(ns("crm:deals",    userId), deals) : null,
       ].filter(Boolean));
     } catch (e) { return dbFail(res, e); }
-    return res.json({ success: true });
+    return res.json({ success: true, ...(merge ? { leadsRev: merge.rev, merge: { added: merge.added, updated: merge.updated, removed: merge.removed, keptNewer: merge.keptNewer, keptUnseen: merge.keptUnseen, droppedDeleted: merge.droppedDeleted } } : {}) });
   }
 
   // ── CLIENTS ───────────────────────────────────────────────────────────
@@ -395,6 +437,7 @@ module.exports = async (req, res) => {
       await sql`ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'COMPLETED'`.catch(()=>{});
       await sql`ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS scheduled_at BIGINT`.catch(()=>{});
       await sql`ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS schedule_config JSONB DEFAULT '{}'`.catch(()=>{});
+      await sql`ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS is_test BOOLEAN DEFAULT false`.catch(()=>{});   // internal/test sends are labelled, not mixed into real numbers
       await sql`ALTER TABLE campaign_leads ADD COLUMN IF NOT EXISTS subject TEXT`.catch(()=>{});
       await sql`ALTER TABLE campaign_leads ADD COLUMN IF NOT EXISTS body TEXT`.catch(()=>{});
       await sql`ALTER TABLE campaign_leads ADD COLUMN IF NOT EXISTS opens INT DEFAULT 0`.catch(()=>{});
@@ -428,6 +471,15 @@ module.exports = async (req, res) => {
         }
 
         const leads = await sql`SELECT * FROM campaign_leads WHERE campaign_id=${id} ORDER BY CASE WHEN status='PENDING' THEN 1 ELSE 0 END, sent_at DESC`;
+        // campaign_leads.opens / .clicks were never filled in (they are always 0), so "follow up the
+        // non-openers" used to select EVERYONE. Fill them from the real tracking events of THIS campaign
+        // (scanner/bot hits excluded).
+        try {
+          const ev = await sql`SELECT lead_id, COUNT(*) FILTER (WHERE event_type='open' AND is_bot IS NOT TRUE)::int AS opens, COUNT(*) FILTER (WHERE event_type='click' AND is_bot IS NOT TRUE)::int AS clicks
+                               FROM tracking_events WHERE campaign_id = ${id} GROUP BY lead_id`;
+          const em = new Map(ev.map(e => [String(e.lead_id), e]));
+          for (const l of leads) { const e = em.get(String(l.lead_id)); l.opens = e ? e.opens : 0; l.clicks = e ? e.clicks : 0; }
+        } catch (e) { console.warn('[CAMPAIGN] tracking overlay skipped:', e.message); }
         return res.json({
           ...camp,
           stats:           typeof camp.stats           === 'string' ? JSON.parse(camp.stats           ||"{}") : (camp.stats           || {}),
@@ -503,15 +555,8 @@ module.exports = async (req, res) => {
             try {
               const own = await sql`SELECT user_id FROM campaigns WHERE id = ${id}`;
               const ownerKey = ns("crm:leads", (own[0] && own[0].user_id) || userId);
-              const arr = await strictGet(ownerKey, []);
-              let hit = false;
-              const out = (Array.isArray(arr) ? arr : []).map(l => {
-                if (!l || l.id !== leadId) return l;
-                hit = true;
-                if (l.status === 'UNSUBSCRIBED') return l;
-                return { ...l, status: finalStatus, notes: (l.notes || '') + `\n[${new Date().toISOString()}] Email ${finalStatus === 'BOUNCED' ? 'bounced' : 'failed'}${failureReason ? ' — ' + String(failureReason).slice(0, 160) : ''}. Not sent again.` };
-              });
-              if (hit) await strictSet(ownerKey, out);
+              await leadstore.patchLeadById(ownerKey, leadId, l => l.status === 'UNSUBSCRIBED' ? l
+                : { ...l, status: finalStatus, notes: (l.notes || '') + `\n[${new Date().toISOString()}] Email ${finalStatus === 'BOUNCED' ? 'bounced' : 'failed'}${failureReason ? ' — ' + String(failureReason).slice(0, 160) : ''}. Not sent again.` });
             } catch (e) { console.warn('[CRM] could not mark lead as ' + finalStatus + ':', e.message); }
           }
 
@@ -565,6 +610,7 @@ module.exports = async (req, res) => {
           VALUES (${campId},${userId},${name||"Campaign"},${Date.now()},${target||"all"},${sender||""},${stats?.sent||0},${stats?.failed||0},${stats?.skipped||0},${JSON.stringify(stats||{})},${JSON.stringify(brief||{})},${JSON.stringify(variants||[])},${campStatus},${scheduled_at||null},${JSON.stringify(schedule_config||{})})
           ON CONFLICT (id) DO UPDATE SET total_sent=EXCLUDED.total_sent, stats=EXCLUDED.stats, brief=EXCLUDED.brief, variants=EXCLUDED.variants, status=EXCLUDED.status, scheduled_at=EXCLUDED.scheduled_at, schedule_config=EXCLUDED.schedule_config
         `;
+        if (req.body.is_test !== undefined) await sql`UPDATE campaigns SET is_test = ${!!req.body.is_test} WHERE id = ${campId}`.catch(()=>{});
         if (campLeads?.length) {
           for (const l of campLeads) {
             await sql`

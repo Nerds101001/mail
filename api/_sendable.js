@@ -25,6 +25,8 @@ function isSendable(lead) {
   if (!String(lead.email || "").trim()) return false;
   if (BAD_STATUS.has(String(lead.status || "").toUpperCase())) return false;
   if (BAD_STAGE.has(String(lead.pipelineStage || "").toUpperCase())) return false;
+  // any do-not-mail flag (opt-out / bounce / failed / closure hold / active conversation — _suppression.js)
+  if (Array.isArray(lead.suppression) && lead.suppression.length) return false;
   return true;
 }
 

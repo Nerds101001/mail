@@ -17,6 +17,8 @@ const nodemailer = require("nodemailer");
 const { internalFetch } = require("./_internal");
 const { optIn, listOptOuts, isOptedOut, ensureOptOutTable, isAdminSession } = require("./_optout");
 const { isSendable } = require("./_sendable");
+const leadstore = require("./_leadstore");
+const { addHold } = require("./_suppression");
 
 async function safeGet(key, fallback) {
   try { const v = await get(key); return v ? JSON.parse(v) : fallback; } catch(e) { return fallback; }
@@ -166,7 +168,7 @@ module.exports = async (req, res) => {
                 WHERE cl.campaign_id=${campFilter}
                 GROUP BY cl.id, cl.campaign_id, cl.lead_id, cl.lead_name, cl.lead_email,
                          cl.lead_company, cl.status, cl.subject, cl.sent_at, cl.variant_index, c.name
-                ORDER BY cl.sent_at DESC LIMIT ${rowLimit}
+                ORDER BY cl.sent_at DESC NULLS LAST LIMIT ${rowLimit}
               `
             : sql`
                 SELECT cl.id, cl.campaign_id, cl.lead_id, cl.lead_name, cl.lead_email,
@@ -180,7 +182,7 @@ module.exports = async (req, res) => {
                 WHERE cl.campaign_id=${campFilter} AND cl.user_id=${userId}
                 GROUP BY cl.id, cl.campaign_id, cl.lead_id, cl.lead_name, cl.lead_email,
                          cl.lead_company, cl.status, cl.subject, cl.sent_at, cl.variant_index, c.name
-                ORDER BY cl.sent_at DESC LIMIT ${rowLimit}
+                ORDER BY cl.sent_at DESC NULLS LAST LIMIT ${rowLimit}
               `
           : isAdmin
             ? sql`
@@ -194,7 +196,7 @@ module.exports = async (req, res) => {
                 LEFT JOIN tracking_events te ON te.lead_id = cl.lead_id AND te.campaign_id = cl.campaign_id
                 GROUP BY cl.id, cl.campaign_id, cl.lead_id, cl.lead_name, cl.lead_email,
                          cl.lead_company, cl.status, cl.subject, cl.sent_at, cl.variant_index, c.name
-                ORDER BY cl.sent_at DESC LIMIT ${rowLimit}
+                ORDER BY cl.sent_at DESC NULLS LAST LIMIT ${rowLimit}
               `
             : sql`
                 SELECT cl.id, cl.campaign_id, cl.lead_id, cl.lead_name, cl.lead_email,
@@ -208,7 +210,7 @@ module.exports = async (req, res) => {
                 WHERE cl.user_id=${userId}
                 GROUP BY cl.id, cl.campaign_id, cl.lead_id, cl.lead_name, cl.lead_email,
                          cl.lead_company, cl.status, cl.subject, cl.sent_at, cl.variant_index, c.name
-                ORDER BY cl.sent_at DESC LIMIT ${rowLimit}
+                ORDER BY cl.sent_at DESC NULLS LAST LIMIT ${rowLimit}
               `,
         // Campaigns dropdown — only show campaigns belonging to this user
         isAdmin
@@ -802,8 +804,17 @@ Return ONLY valid JSON. No markdown. No code fences. Exactly:
           else if (cfg.target === 'hot')      targets = allLeads.filter(l => l.pipelineStage === 'HOT');
           else if (cfg.target === 'group')    targets = allLeads.filter(l => (l.group||'').toLowerCase() === fv);
           else                                targets = allLeads.filter(l => l.status === 'VALID');
-          targets = targets.filter(isSendable);   // never bad / unsubscribed / deleted addresses
-          targets = targets.slice(0, cfg.batch || 30);
+          // A schedule made with the current UI stores the EXACT recipient list the user previewed
+          // (targetIds) — every target mode, in order, no silent cut-off. Older schedules keep the
+          // old rule (first `batch` leads of the simple target modes).
+          const targetIds = Array.isArray(cfgRaw.targetIds) ? cfgRaw.targetIds.map(String) : null;
+          if (targetIds) { const byId = new Map(allLeads.filter(Boolean).map(x => [String(x.id), x])); targets = targetIds.map(id => byId.get(id)).filter(Boolean); }
+          targets = targets.filter(isSendable);   // never bad / unsubscribed / held / deleted addresses
+          if (!targetIds) targets = targets.slice(0, cfg.batch || 30);
+          const { interestHtml: buildInterestHtml } = require('./_retryJob');
+          const btnCfg = { showInterested: !!(rc.showInterested ?? cfgRaw.showInterested), showNotInterested: !!(rc.showNotInterested ?? cfgRaw.showNotInterested) };
+          const exhausted = new Set();   // senders whose daily cap is used up (server-enforced, see _sendcap.js)
+          let stoppedAt = -1;            // index of the first lead that could not be sent because every sender is capped
 
           const senders = allProfiles.filter(p =>
             p.active && (!selectedSenders.length || selectedSenders.includes(p.user || p.email || ''))
@@ -812,7 +823,9 @@ Return ONLY valid JSON. No markdown. No code fences. Exactly:
 
           for (let i = 0; i < targets.length; i++) {
             const l       = targets[i];
-            const profile = senders[i % senders.length];
+            const usable  = senders.filter(p => !exhausted.has(p.user || p.email || ''));
+            if (!usable.length) { stoppedAt = i; break; }
+            const profile = usable[i % usable.length];
             const varIdx  = i % (variants.length || 1);
             const nameT   = l.name || 'there';
             const compT   = l.company || 'your company';
@@ -843,7 +856,7 @@ Return ONLY valid JSON. No markdown. No code fences. Exactly:
             if (attachmentText) body = body + attachmentText;
 
             const ep = profile.type === 'gmail' ? '/api/send-email' : '/api/send-smtp';
-            const pl = { leadId:l.id, to:l.email, subject, body, senderName:cfg.sender||'Enginerds Tech', replyTo:cfg.replyTo||'', campaignId:camp.id, attachments:(selectedAttachments||[]).map(id=>({id})) };
+            const pl = { leadId:l.id, to:l.email, subject, body, senderName:cfg.sender||'Enginerds Tech', replyTo:cfg.replyTo||'', campaignId:camp.id, attachments:(selectedAttachments||[]).map(a=>({id: a && a.id ? a.id : a})), interestHtml: buildInterestHtml(l.id, camp.id, btnCfg) };
             if (profile.type === 'smtp')  pl.smtpConfig = profile;
             if (profile.type === 'gmail') {
               pl.gmailUser = profile.user;
@@ -858,7 +871,7 @@ Return ONLY valid JSON. No markdown. No code fences. Exactly:
               const data = await r.json().catch(()=>({}));
               if      (data.skipped)        { sendStatus = 'SKIPPED'; result.skipped++;  failReason = data.reason || 'Unsubscribed'; }
               else if (data.bounced)        { sendStatus = 'BOUNCED'; result.failed++;   failReason = data.reason || 'Bounced'; }
-              else if (data.rateLimited)    { sendStatus = 'FAILED';  result.failed++;   failReason = data.reason || 'Rate limited / quota exceeded'; }
+              else if (data.rateLimited)    { exhausted.add(profile.user || profile.email || ''); i--; continue; }   // daily cap: try this lead with the next sender
               else if (r.ok && !data.error) { sendStatus = 'SENT';    result.sent++;     msgId = data.messageId || null; }
               else {
                 result.failed++;
@@ -876,16 +889,9 @@ Return ONLY valid JSON. No markdown. No code fences. Exactly:
             if (sendStatus === 'SENT') {
               try {
                 const lKey  = uid === 'admin' ? 'crm:leads' : `crm:leads:${uid}`;
-                const lRaw  = await sql2`SELECT value FROM kv_store WHERE key=${lKey} LIMIT 1`.catch(()=>[]);
-                if (lRaw.length && lRaw[0].value) {
-                  const allLeads = JSON.parse(lRaw[0].value);
-                  const target   = allLeads.find(x => x.id === l.id);
-                  if (target && target.pipelineStage === 'COLD') {
-                    const updated = allLeads.map(x => x.id === l.id ? { ...x, pipelineStage: 'CONTACTED' } : x);
-                    await sql2`UPDATE kv_store SET value=${JSON.stringify(updated)} WHERE key=${lKey}`.catch(()=>{});
-                    console.log(`📬 [STAGE] ${l.id} COLD → CONTACTED (email sent)`);
-                  }
-                }
+                // locked single-lead update (see _leadstore.js) — never rewrites the list from a stale copy
+                const pr = await leadstore.patchLeadById(lKey, l.id, x => x.pipelineStage === 'COLD' ? { ...x, pipelineStage: 'CONTACTED' } : x);
+                if (pr.written) console.log(`📬 [STAGE] ${l.id} COLD → CONTACTED (email sent)`);
               } catch(e) { console.error('[STAGE] CONTACTED update failed:', e.message); }
             }
 
@@ -893,6 +899,22 @@ Return ONLY valid JSON. No markdown. No code fences. Exactly:
               await new Promise(r => setTimeout(r, cfg.rate * 1000));
           }
 
+          if (stoppedAt >= 0) {
+            // Daily caps used up: the remaining recipients are queued (PENDING) and the campaign is
+            // paused with cap_pause, so the server continues it automatically after 24 h (_retryJob.js).
+            const rest = targets.slice(stoppedAt);
+            for (const x of rest) await sql2`
+              INSERT INTO campaign_leads (campaign_id,user_id,lead_id,lead_name,lead_email,lead_company,status)
+              VALUES (${camp.id},${uid},${x.id},${x.name||''},${x.email||''},${x.company||''},'PENDING')`.catch(()=>{});
+            const pausedCfg = { ...cfgRaw, paused_at: Date.now(), pending_count: rest.length, cap_pause: true, pause_reason: 'cap',
+              resume_config: { senderProfiles: senders, variants, mode: sendMode, customSubj, customBody, cfg, selectedAtts: (selectedAttachments||[]).map(a => a && a.id ? a : { id: a }),
+                usePersonalization, attachmentText, senderName: cfg.sender || 'Enginerds Tech', replyTo: cfg.replyTo || '', ...btnCfg } };
+            await sql2`UPDATE campaigns SET status='PAUSED', total_sent=${result.sent}, total_failed=${result.failed}, total_skipped=${result.skipped},
+              stats=${JSON.stringify({sent:result.sent,failed:result.failed,skipped:result.skipped})}::jsonb, schedule_config=${JSON.stringify(pausedCfg)}::jsonb WHERE id=${camp.id}`;
+            ran++;
+            results.push({ ...result, status:'PAUSED', queued: rest.length });
+            continue;
+          }
           await sql2`
             UPDATE campaigns SET status='COMPLETED', total_sent=${result.sent}, total_failed=${result.failed}, total_skipped=${result.skipped},
               stats=${JSON.stringify({sent:result.sent,failed:result.failed,skipped:result.skipped})}::jsonb
@@ -980,12 +1002,13 @@ Return ONLY valid JSON. No markdown. No code fences. Exactly:
 
           // Update lead pipeline stage to REPLIED
           const lKey   = userId === 'admin' ? 'crm:leads' : `crm:leads:${userId}`;
-          const lRaw   = await sql`SELECT value FROM kv_store WHERE key=${lKey} LIMIT 1`.catch(()=>[]);
-          if (lRaw.length) {
-            const leads = JSON.parse(lRaw[0].value);
-            const updated = leads.map(l => l.id === lead.lead_id ? { ...l, pipelineStage: 'REPLIED' } : l);
-            await sql`UPDATE kv_store SET value=${JSON.stringify(updated)} WHERE key=${lKey}`.catch(()=>{});
-          }
+          // Locked single-lead update. A reply never downgrades a closed/negative stage (WON, LOST,
+          // UNSUBSCRIBED, NOT-INTERESTED, DEMO, QUOTED keep their stage).
+          const KEEP = new Set(['WON','LOST','UNSUBSCRIBED','NOT-INTERESTED','DEMO','QUOTED']);
+          await leadstore.patchLeadById(lKey, lead.lead_id, l => KEEP.has(l.pipelineStage) ? l : { ...l, pipelineStage: 'REPLIED' }).catch(e => console.warn('[REPLIES] stage update failed:', e.message));
+          // They answered: someone should now talk to them by hand → active-conversation hold, so no
+          // campaign mails them until the hold is released (Interests → On hold).
+          await addHold({ email: lead.lead_email, type: 'conversation', reason: 'Reply received ' + new Date().toISOString().slice(0, 10), leadId: lead.lead_id, userId, name: lead.lead_name, company: lead.lead_company, by: 'reply-detected' }).catch(e => console.warn('[REPLIES] hold not added:', e.message));
 
           // Auto-create HIGH priority follow-up task
           const tKey   = userId === 'admin' ? 'crm:activity' : `crm:activity:${userId}`;
@@ -1140,76 +1163,19 @@ Return ONLY valid JSON. No markdown. No code fences. Exactly:
       await ensureOptOutTable();
       const sql = getSql();
 
-      // Per-campaign stats — FILTERED BY USER
-      const campaignRows = await sql`
-        SELECT
-          c.id,
-          c.name,
-          c.created_at,
-          c.status AS campaign_status,
-          COUNT(DISTINCT cl.lead_id) FILTER (WHERE cl.status IN ('SENT','REPLIED','BOUNCED','UNSUBSCRIBED')) AS total_sent,
-          COUNT(DISTINCT te.lead_id) FILTER (WHERE te.event_type = 'open'  AND (te.is_bot IS NOT TRUE)) AS unique_opens,
-          COUNT(*)                   FILTER (WHERE te.event_type = 'open'  AND (te.is_bot IS NOT TRUE)) AS total_opens,
-          COUNT(DISTINCT te.lead_id) FILTER (WHERE te.event_type = 'click' AND (te.is_bot IS NOT TRUE)) AS unique_clicks,
-          COUNT(*)                   FILTER (WHERE te.event_type = 'click' AND (te.is_bot IS NOT TRUE)) AS total_clicks,
-          COUNT(DISTINCT cl.lead_id) FILTER (WHERE cl.status = 'REPLIED')      AS replies,
-          COUNT(DISTINCT cl.lead_id) FILTER (WHERE cl.status = 'BOUNCED')      AS bounces,
-          COUNT(DISTINCT cl.lead_id) FILTER (WHERE cl.status = 'UNSUBSCRIBED' OR EXISTS (SELECT 1 FROM opt_outs o WHERE o.email_lc = lower(trim(cl.lead_email)))) AS unsubscribes,
-          COUNT(DISTINCT cl.lead_id) FILTER (WHERE cl.status = 'FAILED')       AS failed,
-          MAX(cl.sent_at) AS last_sent_at,
-          MIN(cl.subject) AS subject_preview
-        FROM campaigns c
-        LEFT JOIN campaign_leads cl ON cl.campaign_id = c.id
-        LEFT JOIN tracking_events te ON te.campaign_id = c.id
-        WHERE c.user_id = ${userId} OR ${userId} = 'admin'
-        GROUP BY c.id, c.name, c.created_at, c.status
-        ORDER BY MAX(cl.sent_at) DESC NULLS LAST
-        LIMIT 50
-      `.catch(() => []);
+      // Per-campaign stats — one honest definition for every screen (see _report.js). Each source is
+      // aggregated separately (the old side-by-side join multiplied opens by the number of leads).
+      const campaigns = await require('./_report').campaignStats({ userId, isAdmin: userId === 'admin' || await isAdminSession(token) });
 
-      const campaigns = campaignRows.map(r => {
-        const sent        = parseInt(r.total_sent)      || 0;
-        const uOpens      = parseInt(r.unique_opens)    || 0;
-        const tOpens      = parseInt(r.total_opens)     || 0;
-        const uClicks     = parseInt(r.unique_clicks)   || 0;
-        const tClicks     = parseInt(r.total_clicks)    || 0;
-        const replies     = parseInt(r.replies)         || 0;
-        const bounces     = parseInt(r.bounces)         || 0;
-        const unsubs      = parseInt(r.unsubscribes)    || 0;
-        const failed      = parseInt(r.failed)          || 0;
-        return {
-          id:             r.id,
-          name:           r.name,
-          status:         r.campaign_status,
-          createdAt:      r.created_at,
-          lastSentAt:     r.last_sent_at,
-          subjectPreview: r.subject_preview,
-          sent,
-          uniqueOpens:    uOpens,
-          totalOpens:     tOpens,
-          uniqueClicks:   uClicks,
-          totalClicks:    tClicks,
-          replies,
-          bounces,
-          unsubscribes:   unsubs,
-          failed,
-          openRate:     sent > 0 ? Math.round(uOpens  / sent * 100) : 0,
-          clickRate:    sent > 0 ? Math.round(uClicks / sent * 100) : 0,
-          replyRate:    sent > 0 ? Math.round(replies / sent * 100) : 0,
-          bounceRate:   sent > 0 ? Math.round(bounces / sent * 100) : 0,
-          unsubRate:    sent > 0 ? Math.round(unsubs  / sent * 100) : 0,
-        };
-      });
-
-      // Overall totals
-      const totals = campaigns.reduce((acc, c) => ({
-        sent:         acc.sent         + c.sent,
-        uniqueOpens:  acc.uniqueOpens  + c.uniqueOpens,
-        uniqueClicks: acc.uniqueClicks + c.uniqueClicks,
-        replies:      acc.replies      + c.replies,
-        bounces:      acc.bounces      + c.bounces,
-        unsubscribes: acc.unsubscribes + c.unsubscribes,
-      }), { sent: 0, uniqueOpens: 0, uniqueClicks: 0, replies: 0, bounces: 0, unsubscribes: 0 });
+      // Overall totals — REAL campaigns only; internal test sends are listed but not added in.
+      const real = campaigns.filter(c => !c.isTest);
+      const totals = real.reduce((acc, c) => ({
+        sent: acc.sent + c.sent, attempted: acc.attempted + c.attempted, failed: acc.failed + c.failed, skipped: acc.skipped + c.skipped, queued: acc.queued + c.queued,
+        uniqueOpens: acc.uniqueOpens + c.uniqueOpens, uniqueClicks: acc.uniqueClicks + c.uniqueClicks, replies: acc.replies + c.replies,
+        bounces: acc.bounces + c.bounces, unsubscribes: acc.unsubscribes + c.unsubscribes, interested: acc.interested + c.interested, notInterested: acc.notInterested + c.notInterested,
+        proxyOpens: acc.proxyOpens + c.proxyOpens, totalOpens: acc.totalOpens + c.totalOpens, blockedOpens: acc.blockedOpens + c.blockedOpens, humanSignals: acc.humanSignals + c.humanSignals,
+      }), { sent: 0, attempted: 0, failed: 0, skipped: 0, queued: 0, uniqueOpens: 0, uniqueClicks: 0, replies: 0, bounces: 0, unsubscribes: 0, interested: 0, notInterested: 0, proxyOpens: 0, totalOpens: 0, blockedOpens: 0, humanSignals: 0 });
+      totals.campaignCount = real.length; totals.testCampaigns = campaigns.length - real.length;
 
       return res.json({ campaigns, totals });
     } catch(e) {

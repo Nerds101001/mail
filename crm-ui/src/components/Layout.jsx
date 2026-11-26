@@ -5,7 +5,7 @@ import {
   LayoutDashboard, CheckSquare, Users, GitBranch, Send,
   UserCheck, FileText, BarChart2, Settings, LogOut, Zap, Mail, UserX, History, Paperclip,
   Eye, Pause, X as XIcon, ChevronRight, Receipt, Layers, TrendingUp, Menu,
-  Home, MoreHorizontal, Phone,
+  Home, MoreHorizontal, Phone, Search as SearchIcon,
 } from 'lucide-react'
 import * as campaignRunner from '../campaignRunner'
 
@@ -16,6 +16,7 @@ const NAV = [
   ]},
   { label: 'Sales', items: [
     { to: '/leads',       icon: Users,       label: 'Leads' },
+    { to: '/find',        icon: SearchIcon,  label: 'Find' },
     { to: '/pipeline',    icon: GitBranch,   label: 'Pipeline' },
     { to: '/campaign',    icon: Send,        label: 'Campaign' },
     { to: '/drip',        icon: Layers,      label: 'Drip Sequences' },

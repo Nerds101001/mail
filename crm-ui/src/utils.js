@@ -62,13 +62,34 @@ export const PIPELINE_STAGES = ['COLD','CONTACTED','OPENED','HOT','DEMO','QUOTED
 // enforces it too, see api/_sendable.js). To mail the person again, correct their e-mail address.
 const NOT_SENDABLE_STATUS = new Set(['INVALID','INVALID-LENGTH','TYPO','DISPOSABLE','DUPLICATE','BOUNCED','FAILED','UNSUBSCRIBED'])
 const NOT_SENDABLE_STAGE  = new Set(['UNSUBSCRIBED','NOT-INTERESTED'])
-export function isSendable(l) {
-  if (!l || typeof l !== 'object' || l.deleted) return false
-  if (!String(l.email || '').trim()) return false
-  if (NOT_SENDABLE_STATUS.has(String(l.status || '').toUpperCase())) return false
-  if (NOT_SENDABLE_STAGE.has(String(l.pipelineStage || '').toUpperCase())) return false
-  return true
+// One badge per do-not-mail reason. The server sets lead.suppression = ['optout','closure',…] (api/_suppression.js).
+export const SUPPRESSION_META = {
+  optout:       { label: 'Opted out',           icon: '🚫', cls: 'bg-slate-200 text-slate-700' },
+  bounce:       { label: 'Hard bounce',         icon: '⚡', cls: 'bg-red-100 text-red-700' },
+  failed:       { label: 'Send failed',         icon: '✗',  cls: 'bg-red-100 text-red-700' },
+  closure:      { label: 'Closure hold',        icon: '🔒', cls: 'bg-purple-100 text-purple-700' },
+  conversation: { label: 'Active conversation', icon: '💬', cls: 'bg-amber-100 text-amber-800' },
 }
+const STATUS_REASON = { INVALID: 'Invalid address', 'INVALID-LENGTH': 'Invalid address', TYPO: 'Typo in address', DISPOSABLE: 'Disposable address', DUPLICATE: 'Duplicate',
+  BOUNCED: 'Hard bounce', FAILED: 'Send failed', UNSUBSCRIBED: 'Opted out' }
+
+// WHY a lead will not be mailed → { code, label } — or null when it is send-safe.
+// "VALID" + "in a group" is NOT enough: any do-not-mail flag blocks it. Used for targeting, the pre-send
+// exclusion report and the badges, so they can never disagree.
+export function sendBlockReason(l) {
+  if (!l || typeof l !== 'object') return { code: 'missing', label: 'No such lead' }
+  if (l.deleted) return { code: 'deleted', label: 'In trash' }
+  if (!String(l.email || '').trim()) return { code: 'noemail', label: 'No email address' }
+  const flags = Array.isArray(l.suppression) ? l.suppression : []
+  if (flags.length) return { code: flags[0], label: (SUPPRESSION_META[flags[0]] || { label: flags[0] }).label }
+  const st = String(l.status || '').toUpperCase()
+  if (NOT_SENDABLE_STATUS.has(st)) return { code: 'status:' + st, label: STATUS_REASON[st] || st }
+  const sg = String(l.pipelineStage || '').toUpperCase()
+  if (sg === 'UNSUBSCRIBED') return { code: 'optout', label: 'Opted out' }
+  if (sg === 'NOT-INTERESTED') return { code: 'stage:NOT-INTERESTED', label: 'Not interested' }
+  return null
+}
+export function isSendable(l) { return sendBlockReason(l) === null }
 
 export const STAGE_COLORS = {
   COLD:     { bg: 'bg-slate-100',   text: 'text-slate-600',   dot: '#94a3b8' },

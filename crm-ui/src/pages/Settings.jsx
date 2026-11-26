@@ -194,12 +194,7 @@ export default function Settings() {
     const savedRes = await fetch('/api/crm?type=save' + (viewAs ? `&viewAs=${encodeURIComponent(viewAs)}` : ''), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${crmToken()}` },
-      body: JSON.stringify({
-        leads, clients, deals,
-        profiles: updatedProfiles,
-        settings,
-        activity: (activity || []).slice(-200),
-      }),
+      body: JSON.stringify({ profiles: updatedProfiles }),   // only what changed — never the lead list
     }).catch(e => { console.warn('SMTP profile save failed', e); return null })
     if (!savedRes || !savedRes.ok) { toast('Could not save the SMTP profile (server problem) — please try again', 'error'); return }
     toast('SMTP profile saved ✓', 'success')

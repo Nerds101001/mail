@@ -1,11 +1,12 @@
 import { useState, useEffect } from 'react'
 import { useCRM } from '../store'
-import { enrichLead, isValidEmail, PIPELINE_STAGES, STAGE_COLORS, STATUS_COLORS, fmtDate } from '../utils'
+import { enrichLead, isValidEmail, PIPELINE_STAGES, STAGE_COLORS, STATUS_COLORS, fmtDate, isSendable, SUPPRESSION_META } from '../utils'
+import { SuppressionBadges, SavedViews, setHold, exportEverything } from '../components/Suppression'
 import { Modal, Btn, Input, Select, Textarea, Badge, Empty, PageHeader, toast } from '../components/ui'
 import { Plus, Upload, CheckCircle, Zap, Trash2, UserCheck, Search, Filter, Flame, Users, Download, MessageSquare, RefreshCw, RotateCcw, AlertTriangle, Phone } from 'lucide-react'
 
 export default function Leads() {
-  const { leads, setLeads, profiles, settings, logActivity, pushToRedis, saveLeads } = useCRM()
+  const { leads, setLeads, profiles, settings, logActivity, pushToRedis, saveLeads, loadFromRedis, viewAs } = useCRM()
   const isAdmin = localStorage.getItem('crm_role') === 'admin'
   const [showTrash, setShowTrash] = useState(false)
   const [search, setSearch]   = useState('')
@@ -13,6 +14,8 @@ export default function Leads() {
   const [statusF, setStatusF] = useState('')
   const [priF, setPriF]       = useState('')
   const [groupF, setGroupF]   = useState('')
+  const [suppF, setSuppF]     = useState('')   // do-not-mail filter: '' | 'safe' | 'blocked' | optout | bounce | failed | closure | conversation
+  const [exporting, setExporting] = useState(false)
   const [selected, setSelected] = useState(new Set())
   const [addOpen, setAddOpen] = useState(false)
   const [editOpen, setEditOpen] = useState(false)
@@ -42,7 +45,7 @@ export default function Leads() {
   const [page, setPage] = useState(0)
 
   // Reset page when filters change
-  useEffect(() => { setPage(0) }, [search, stageF, statusF, priF, groupF]) // eslint-disable-line
+  useEffect(() => { setPage(0) }, [search, stageF, statusF, priF, groupF, suppF]) // eslint-disable-line
 
   // Auto-load engagement scores on mount (only first page for speed)
   useEffect(() => {
@@ -60,7 +63,9 @@ export default function Leads() {
   const groupStats = uniqueGroups.map(group => ({
     name: group,
     count: activeLeads.filter(l => l.group === group).length,
-    validCount: activeLeads.filter(l => l.group === group && l.status === 'VALID').length
+    // "valid" is NOT "safe to mail": count what a campaign would really send to, and what is held back
+    sendable: activeLeads.filter(l => l.group === group && isSendable(l)).length,
+    blocked:  activeLeads.filter(l => l.group === group && !isSendable(l)).length,
   }))
   const defaultGroupCount = activeLeads.filter(l => !l.group || l.group === 'Default').length
 
@@ -72,6 +77,7 @@ export default function Leads() {
       && (!statusF || l.status === statusF)
       && (!priF    || l.priority === priF)
       && (!groupF  || l.group === groupF)
+      && (!suppF   || (suppF === 'safe' ? isSendable(l) : suppF === 'blocked' ? !isSendable(l) : (l.suppression || []).includes(suppF)))
   })
 
   // Trash filtered view
@@ -467,6 +473,32 @@ export default function Leads() {
     setCallingId(null)
   }
 
+  // Closure / active-conversation hold: the server refuses every email to a held address until it is released
+  // (Interests → On hold). Works on the selected leads.
+  async function bulkHold(holdType) {
+    const ids = [...selected]
+    if (!ids.length) return
+    const label = holdType === 'closure' ? 'closure hold' : 'active-conversation hold'
+    const reason = prompt(`Put ${ids.length} contact(s) on ${label}.\n\nReason (shown next to the badge and in exports):`, '')
+    if (reason === null) return
+    try {
+      const d = await setHold({ leadIds: ids, holdType, reason: reason.trim(), viewAs })
+      toast(`${d.added} contact(s) put on ${label} — they will not be emailed until released`, 'success')
+      setSelected(new Set()); await loadFromRedis()
+    } catch (e) { toast('Hold not saved: ' + e.message, 'error') }
+  }
+
+  // One click: leads + central unsubscribe list + hold/exclusion records, as three CSV files.
+  async function exportAll() {
+    const filteredNow = filtered.length < activeLeads.length
+    setExporting(true)
+    try {
+      const c = await exportEverything({ ids: filteredNow ? filtered.map(l => l.id) : null, viewAs })
+      toast(`Exported ${c.leads} lead(s)${filteredNow ? ' (current filter)' : ''}, ${c.unsubscribes} unsubscribe(s), ${c.exclusions} hold/exclusion record(s) — 3 files`, 'success')
+    } catch (e) { toast('Export failed: ' + e.message, 'error') }
+    setExporting(false)
+  }
+
   function bulkChangeStage() {
     if (!selected.size || !bulkStage) { toast('Select leads and a stage', 'info'); return }
     // opted-out contacts are left alone (unless the target IS "UNSUBSCRIBED") — see updateLead above
@@ -533,6 +565,7 @@ export default function Leads() {
             <Download size={14} /> Export CSV
           </Btn>
         )}
+        {!showTrash && <Btn variant="secondary" size="sm" onClick={exportAll} disabled={exporting} title="Leads (stable IDs, original batch, current group, status, stage, timestamps) + the central unsubscribe list + hold/exclusion records with reasons — three CSV files"><Download size={14} /> {exporting ? 'Exporting…' : filtered.length < activeLeads.length ? `Full export (${filtered.length} filtered)` : 'Full export (3 files)'}</Btn>}
         {!showTrash && <Btn variant="secondary" size="sm" onClick={verifyAllEmails} disabled={verifying}>{verifying ? 'Verifying...' : <><CheckCircle size={14}/> Re-Verify</>}</Btn>}
         {!showTrash && <Btn variant="secondary" size="sm" onClick={doCheckReplies} disabled={checkReplies}><RefreshCw size={14}/>{checkReplies?'Checking…':'Check Replies'}</Btn>}
         {isAdmin && deletedLeads.length > 0 && (
@@ -552,7 +585,7 @@ export default function Leads() {
               <div className="bg-slate-50 rounded-lg p-3 border border-slate-200">
                 <div className="text-xs text-slate-500 mb-1">Default</div>
                 <div className="text-lg font-bold text-slate-900">{defaultGroupCount}</div>
-                <div className="text-xs text-slate-500">{activeLeads.filter(l => (!l.group || l.group === 'Default') && l.status === 'VALID').length} valid</div>
+                <div className="text-xs text-slate-500">{activeLeads.filter(l => (!l.group || l.group === 'Default') && isSendable(l)).length} send-safe</div>
               </div>
             )}
             {groupStats.map(stat => (
@@ -563,7 +596,7 @@ export default function Leads() {
               >
                 <div className="text-xs text-blue-600 mb-1 font-medium truncate">{stat.name}</div>
                 <div className="text-lg font-bold text-blue-900">{stat.count}</div>
-                <div className="text-xs text-blue-600">{stat.validCount} valid</div>
+                <div className="text-xs text-blue-600">{stat.sendable} send-safe{stat.blocked > 0 && <span className="text-red-500"> · {stat.blocked} held/excluded</span>}</div>
               </div>
             ))}
           </div>
@@ -601,7 +634,13 @@ export default function Leads() {
           </select>
           <select className="input w-36" value={statusF} onChange={e => setStatusF(e.target.value)}>
             <option value="">All Status</option>
-            {['VALID','SENT','REPLIED','FOLLOW-UP','INVALID','DUPLICATE','PERSONAL','ROLE-BASED'].map(s => <option key={s}>{s}</option>)}
+            {['VALID','SENT','REPLIED','FOLLOW-UP','INVALID','DUPLICATE','BOUNCED','FAILED','UNSUBSCRIBED'].map(s => <option key={s}>{s}</option>)}
+          </select>
+          <select className="input w-44" value={suppF} onChange={e => setSuppF(e.target.value)} title="Do-not-mail filter">
+            <option value="">Any mail safety</option>
+            <option value="safe">✓ Send-safe only</option>
+            <option value="blocked">⛔ Not mailable (any reason)</option>
+            {Object.entries(SUPPRESSION_META).map(([k, m]) => <option key={k} value={k}>{m.icon} {m.label}</option>)}
           </select>
           <select className="input w-32" value={priF} onChange={e => setPriF(e.target.value)}>
             <option value="">All Priority</option>
@@ -611,6 +650,8 @@ export default function Leads() {
             <option value="">All Groups</option>
             {uniqueGroups.map(g => <option key={g} value={g}>{g}</option>)}
           </select>
+          <SavedViews page="leads" current={{ search, stageF, statusF, priF, groupF, suppF }}
+            onApply={v => { setSearch(v.search || ''); setStageF(v.stageF || ''); setStatusF(v.statusF || ''); setPriF(v.priF || ''); setGroupF(v.groupF || ''); setSuppF(v.suppF || '') }} />
         </>}
         {selected.size > 0 && (
           <div className="flex items-center gap-2">
@@ -625,6 +666,12 @@ export default function Leads() {
                 {PIPELINE_STAGES.map(s => <option key={s} value={s}>{s}</option>)}
               </select>
               {bulkStage && <Btn variant="secondary" size="sm" onClick={bulkChangeStage}>Apply</Btn>}
+              <select className="text-xs border border-slate-200 rounded-lg px-2 py-1.5 bg-white text-slate-600 focus:outline-none focus:ring-2 focus:ring-indigo-300"
+                value="" onChange={e => { if (e.target.value) bulkHold(e.target.value) }} title="Stop all emails to the selected contacts until the hold is released">
+                <option value="">⏸ Put on hold…</option>
+                <option value="closure">🔒 Closure hold</option>
+                <option value="conversation">💬 Active conversation</option>
+              </select>
               <Btn variant="danger" size="sm" onClick={bulkDelete}><Trash2 size={13} /> Delete</Btn>
             </>)}
           </div>
@@ -690,6 +737,7 @@ export default function Leads() {
                     </td>
                     <td className="px-4 py-3">
                       <span className={`badge text-[11px] ${stc}`}>{l.status || '—'}</span>
+                      <SuppressionBadges lead={l} className="mt-1 block" />
                     </td>
                     <td className="px-4 py-3">
                       {scores[l.id] ? (
