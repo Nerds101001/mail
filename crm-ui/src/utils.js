@@ -51,7 +51,7 @@ export const enrichLead = (l) => {
   return l
 }
 
-export const PIPELINE_STAGES = ['COLD','CONTACTED','OPENED','HOT','DEMO','QUOTED','WON','LOST','UNSUBSCRIBED','NOT-INTERESTED']
+export const PIPELINE_STAGES = ['COLD','CONTACTED','OPENED','REPLIED','HOT','DEMO','QUOTED','WON','LOST','UNSUBSCRIBED','NOT-INTERESTED']
 
 // Which leads may be e-mailed at all. KEEP IN STEP with api/_sendable.js (scheduled campaigns use that copy).
 // Not sendable: soft-deleted, no address, a status saying the address is bad/gone (INVALID, INVALID-LENGTH,
@@ -95,6 +95,7 @@ export const STAGE_COLORS = {
   COLD:     { bg: 'bg-slate-100',   text: 'text-slate-600',   dot: '#94a3b8' },
   CONTACTED:{ bg: 'bg-blue-100',    text: 'text-blue-700',    dot: '#3b82f6' },
   OPENED:   { bg: 'bg-amber-100',   text: 'text-amber-700',   dot: '#f59e0b' },
+  REPLIED:  { bg: 'bg-emerald-100', text: 'text-emerald-800', dot: '#059669' },
   HOT:      { bg: 'bg-red-100',     text: 'text-red-700',     dot: '#ef4444' },
   DEMO:     { bg: 'bg-purple-100',  text: 'text-purple-700',  dot: '#8b5cf6' },
   QUOTED:   { bg: 'bg-indigo-100',  text: 'text-indigo-700',  dot: '#6366f1' },

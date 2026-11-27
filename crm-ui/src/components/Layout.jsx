@@ -5,7 +5,7 @@ import {
   LayoutDashboard, CheckSquare, Users, GitBranch, Send,
   UserCheck, FileText, BarChart2, Settings, LogOut, Zap, Mail, UserX, History, Paperclip,
   Eye, Pause, X as XIcon, ChevronRight, Receipt, Layers, TrendingUp, Menu,
-  Home, MoreHorizontal, Phone, Search as SearchIcon,
+  Home, MoreHorizontal, Phone, Search as SearchIcon, Inbox,
 } from 'lucide-react'
 import * as campaignRunner from '../campaignRunner'
 
@@ -21,6 +21,7 @@ const NAV = [
     { to: '/campaign',    icon: Send,        label: 'Campaign' },
     { to: '/drip',        icon: Layers,      label: 'Drip Sequences' },
     { to: '/history',     icon: History,     label: 'Cam. History' },
+    { to: '/replies',     icon: Inbox,       label: 'Replies' },
     { to: '/calls',       icon: Phone,       label: 'AI Calls' },
     { to: '/attachments', icon: Paperclip,   label: 'Attachments' },
   ]},
@@ -112,10 +113,9 @@ export default function Layout({ children, taskCount = 0 }) {
         }, ...prev].slice(0, 5))
         setTimeout(() => setLiveAlerts(prev => prev.filter(a => a.id !== alertId)), 12000)
         const lead = leadsRef.current.find(l => l.id === leadId)
-        if (lead && lead.pipelineStage !== 'REPLIED') {
-          const updated = leadsRef.current.map(l => l.id === leadId ? { ...l, pipelineStage: 'REPLIED' } : l)
-          setLeadsRef.current(updated)
-          saveLeadsRef.current(updated)
+        if (lead && !lead.repliedAt) {
+          // show it at once; the server already stored the change (stage, reply time, hold) — nothing is saved from here
+          setLeadsRef.current(leadsRef.current.map(l => l.id === leadId ? { ...l, repliedAt: Date.now(), pipelineStage: ['WON','LOST','UNSUBSCRIBED','NOT-INTERESTED','DEMO','QUOTED'].includes(l.pipelineStage) ? l.pipelineStage : 'REPLIED' } : l))
         }
       } catch {}
     }

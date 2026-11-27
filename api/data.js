@@ -10,6 +10,8 @@
 //   POST   /api/data?type=export  {ids?}             → { files: [{name, csv}] }  leads + unsubscribes + holds/exclusions
 //   GET    /api/data?type=campaign-report&id=        → one campaign's delivery + engagement numbers
 //   GET/POST/DELETE /api/data?type=views             → saved search / filter views
+//   GET    /api/data?type=replies&kind=&campaign=&q=&from=&to=&handled=   → replies found in the mailboxes (+ counts per kind, last scan)
+//   POST   /api/data?type=replies {action: scan | handled | interested | not-interested | hold, id | ids}
 
 const { getSql } = require("./_db");
 const { sessionUserId } = require("./_signature");
@@ -259,7 +261,57 @@ module.exports = async (req, res) => {
       return res.status(405).json({ error: "Method not allowed" });
     }
 
-    return res.status(400).json({ error: "Use ?type=holds | suppression | allowance | search | export | views" });
+    // ── REPLIES ───────────────────────────────────────────────────────────────────────────────
+    if (type === "replies") {
+      const replies = require("./_replies");
+      const all = me.isAdmin && !req.query.viewAs;
+      if (req.method === "GET") {
+        const h = req.query.handled;
+        return res.json(await replies.listReplies({ scope: me.scope, all, kind: req.query.kind, campaignId: req.query.campaign, q: req.query.q, from: req.query.from, to: req.query.to,
+          handled: h === "1" ? true : h === "0" ? false : undefined, limit: req.query.limit, offset: req.query.offset }));
+      }
+      if (req.method !== "POST") return res.status(405).json({ error: "Method not allowed" });
+      const { action, id, ids, handled } = req.body || {};
+      if (action === "scan") return res.json(await replies.scanAll());
+      await replies.ensure();
+      const wanted = (Array.isArray(ids) ? ids : [id]).map(Number).filter(Boolean);
+      if (!wanted.length) return res.status(400).json({ error: "No reply selected" });
+      const rows = await sql`SELECT * FROM replies WHERE id = ANY(${wanted})`;
+      const mine = rows.filter(r => all || r.user_id === me.scope);
+      if (!mine.length) return res.status(404).json({ error: "Reply not found" });
+      if (action === "handled") return res.json({ ok: true, updated: await replies.markHandled(mine.map(r => r.id), handled !== false, me.userId, handled !== false ? "done" : null) });
+
+      const r = mine[0];
+      const key = leadstore.keyFor(r.user_id);
+      const stamp = new Date().toISOString();
+      if (action === "interested") {
+        const { isOptedOut } = require("./_optout");
+        if (r.lead_email && await isOptedOut(r.lead_email)) return res.status(409).json({ error: "This contact has opted out — restore them on the Interests page first" });
+        if (r.lead_id) await leadstore.patchLeadById(key, r.lead_id, l => (l.status === "UNSUBSCRIBED" || l.pipelineStage === "UNSUBSCRIBED") ? l
+          : { ...l, pipelineStage: "DEMO", notes: (l.notes || "") + `\n[${stamp}] Marked Interested from their reply` });
+        await sql`ALTER TABLE campaign_leads ADD COLUMN IF NOT EXISTS interest_action TEXT`.catch(() => {});
+        if (r.lead_id && r.campaign_id) await sql`UPDATE campaign_leads SET interest_action = 'demo' WHERE lead_id = ${r.lead_id} AND campaign_id = ${r.campaign_id}`;
+        await replies.markHandled([r.id], true, me.userId, "interested");
+        return res.json({ ok: true, outcome: "interested" });
+      }
+      if (action === "not-interested") {
+        if (!r.lead_email) return res.status(400).json({ error: "This reply has no lead address" });
+        await require("./_optout").optOut({ email: r.lead_email, leadId: r.lead_id, campaignId: r.campaign_id, userId: r.user_id, name: r.lead_name, company: r.lead_company, source: "reply-not-interested" });
+        await refreshSuppression();
+        await replies.markHandled([r.id], true, me.userId, "not-interested");
+        return res.json({ ok: true, outcome: "not-interested" });
+      }
+      if (action === "hold") {
+        if (!r.lead_email) return res.status(400).json({ error: "This reply has no lead address" });
+        await supp.addHold({ email: r.lead_email, type: "conversation", reason: "Put on hold from the Replies page", leadId: r.lead_id, userId: r.user_id, name: r.lead_name, company: r.lead_company, by: me.userId });
+        await refreshSuppression();
+        await replies.markHandled([r.id], true, me.userId, "hold");
+        return res.json({ ok: true, outcome: "hold" });
+      }
+      return res.status(400).json({ error: "Unknown action" });
+    }
+
+    return res.status(400).json({ error: "Use ?type=holds | suppression | allowance | search | export | views | replies" });
   } catch (e) {
     console.error(`[DATA] ${type} failed:`, e.message);
     return res.status(500).json({ error: e.message });

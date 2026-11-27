@@ -41,7 +41,7 @@ function ensure() {
         INSERT INTO send_slots (sender_lc, at, lead_id, campaign_id, state)
         SELECT lower(trim(sender_email)), sent_at, lead_id, campaign_id, 'sent'
         FROM campaign_leads
-        WHERE status = 'SENT' AND sent_at >= ${since} AND coalesce(trim(sender_email), '') <> ''`.catch(e => console.warn("[CAP] backfill skipped:", e.message));
+        WHERE status IN ('SENT', 'REPLIED') AND sent_at >= ${since} AND coalesce(trim(sender_email), '') <> ''`.catch(e => console.warn("[CAP] backfill skipped:", e.message));
     }
   })().catch(e => { ready = null; throw e; });
   return ready;

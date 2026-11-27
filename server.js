@@ -167,9 +167,8 @@ function autoCheckReplies() {
   };
   const fakeRes = {
     json:   (data) => {
-      if (data.repliesFound > 0) {
-        console.log(`🔔 [AUTO-REPLIES] Found ${data.repliesFound} new reply(ies):`, data.repliedLeads);
-      }
+      if (data.found > 0) console.log(`🔔 [AUTO-REPLIES] ${data.found} new message(s) matched to leads:`, JSON.stringify(data.byKind), JSON.stringify(data.repliedLeads));
+      for (const m of data.mailboxes || []) if (!m.ok) console.warn(`🔔 [AUTO-REPLIES] mailbox ${m.mailbox} could not be read: ${m.error}`);
     },
     status: (code) => ({ json: () => {} }),
   };
@@ -178,8 +177,8 @@ function autoCheckReplies() {
   });
 }
 
-// Run once 30 seconds after startup (let DB settle), then every 5 minutes
-setTimeout(() => {
+// Run once 30 seconds after startup (let DB settle), then every 5 minutes. Switch off with AUTO_REPLIES=0.
+if (process.env.AUTO_REPLIES !== "0") setTimeout(() => {
   autoCheckReplies();
   setInterval(autoCheckReplies, 5 * 60 * 1000);
 }, 30 * 1000);

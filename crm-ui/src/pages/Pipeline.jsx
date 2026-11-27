@@ -4,7 +4,7 @@ import { PIPELINE_STAGES, STAGE_COLORS, fmtCurrency } from '../utils'
 import { PageHeader, Btn, toast } from '../components/ui'
 import { Flame, Eye, MousePointer, Search, RefreshCw, Filter, X, Trophy, IndianRupee } from 'lucide-react'
 
-const TABS = ['ALL', 'COLD', 'CONTACTED', 'OPENED', 'HOT', 'DEMO', 'QUOTED', 'WON', 'LOST', 'UNSUBSCRIBED']
+const TABS = ['ALL', 'COLD', 'CONTACTED', 'OPENED', 'REPLIED', 'HOT', 'DEMO', 'QUOTED', 'WON', 'LOST', 'UNSUBSCRIBED']
 
 const TAB_META = {
   ALL:          { icon: '📋', label: 'All Leads' },

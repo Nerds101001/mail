@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react'
 import { useCRM } from '../store'
 import { enrichLead, isValidEmail, PIPELINE_STAGES, STAGE_COLORS, STATUS_COLORS, fmtDate, isSendable, SUPPRESSION_META } from '../utils'
 import { SuppressionBadges, SavedViews, setHold, exportEverything } from '../components/Suppression'
+import { ago } from './Replies'
 import { Modal, Btn, Input, Select, Textarea, Badge, Empty, PageHeader, toast } from '../components/ui'
 import { Plus, Upload, CheckCircle, Zap, Trash2, UserCheck, Search, Filter, Flame, Users, Download, MessageSquare, RefreshCw, RotateCcw, AlertTriangle, Phone } from 'lucide-react'
 
@@ -14,6 +15,7 @@ export default function Leads() {
   const [statusF, setStatusF] = useState('')
   const [priF, setPriF]       = useState('')
   const [groupF, setGroupF]   = useState('')
+  const [replyF, setReplyF]   = useState('')   // reply filter: '' | 'replied' | 'auto' | 'none' (mailed, no reply)
   const [suppF, setSuppF]     = useState('')   // do-not-mail filter: '' | 'safe' | 'blocked' | optout | bounce | failed | closure | conversation
   const [exporting, setExporting] = useState(false)
   const [selected, setSelected] = useState(new Set())
@@ -45,7 +47,7 @@ export default function Leads() {
   const [page, setPage] = useState(0)
 
   // Reset page when filters change
-  useEffect(() => { setPage(0) }, [search, stageF, statusF, priF, groupF, suppF]) // eslint-disable-line
+  useEffect(() => { setPage(0) }, [search, stageF, statusF, priF, groupF, suppF, replyF]) // eslint-disable-line
 
   // Auto-load engagement scores on mount (only first page for speed)
   useEffect(() => {
@@ -77,6 +79,7 @@ export default function Leads() {
       && (!statusF || l.status === statusF)
       && (!priF    || l.priority === priF)
       && (!groupF  || l.group === groupF)
+      && (!replyF  || (replyF === 'replied' ? !!l.repliedAt : replyF === 'auto' ? (!!l.autoReplyAt && !l.repliedAt) : (!l.repliedAt && (['SENT','FOLLOW-UP'].includes(l.status) || (l.pipelineStage && l.pipelineStage !== 'COLD')))))
       && (!suppF   || (suppF === 'safe' ? isSendable(l) : suppF === 'blocked' ? !isSendable(l) : (l.suppression || []).includes(suppF)))
   })
 
@@ -543,8 +546,10 @@ export default function Leads() {
     try {
       const r = await fetch('/api/check-replies', { headers:{ Authorization:`Bearer ${localStorage.getItem('crm_token')||''}` } })
       const d = await r.json()
-      if (d.repliesFound > 0) {
-        toast(`🚨 ${d.repliesFound} new repl${d.repliesFound===1?'y':'ies'} detected!`, 'success')
+      if (d.ok === false) {
+        toast(d.reason === 'Gmail not connected' ? 'No Gmail mailbox is connected — replies cannot be checked' : 'The mailbox could not be read — open the Replies page for details', 'error')
+      } else if (d.repliesFound > 0) {
+        toast(`🚨 ${d.repliesFound} new repl${d.repliesFound===1?'y':'ies'} detected! See the Replies page.`, 'success')
         // Refresh leads
         const lr = await fetch('/api/get-crm-data', { headers:{ Authorization:`Bearer ${localStorage.getItem('crm_token')||''}` } })
         const ld = await lr.json()
@@ -642,6 +647,12 @@ export default function Leads() {
             <option value="blocked">⛔ Not mailable (any reason)</option>
             {Object.entries(SUPPRESSION_META).map(([k, m]) => <option key={k} value={k}>{m.icon} {m.label}</option>)}
           </select>
+          <select className="input w-40" value={replyF} onChange={e => setReplyF(e.target.value)} title="Reply filter — replies are read from your connected Gmail mailbox">
+            <option value="">Any reply state</option>
+            <option value="replied">↩ Replied</option>
+            <option value="none">Mailed, no reply</option>
+            <option value="auto">🤖 Auto-reply only</option>
+          </select>
           <select className="input w-32" value={priF} onChange={e => setPriF(e.target.value)}>
             <option value="">All Priority</option>
             <option>HIGH</option><option>MEDIUM</option><option>LOW</option>
@@ -650,8 +661,8 @@ export default function Leads() {
             <option value="">All Groups</option>
             {uniqueGroups.map(g => <option key={g} value={g}>{g}</option>)}
           </select>
-          <SavedViews page="leads" current={{ search, stageF, statusF, priF, groupF, suppF }}
-            onApply={v => { setSearch(v.search || ''); setStageF(v.stageF || ''); setStatusF(v.statusF || ''); setPriF(v.priF || ''); setGroupF(v.groupF || ''); setSuppF(v.suppF || '') }} />
+          <SavedViews page="leads" current={{ search, stageF, statusF, priF, groupF, suppF, replyF }}
+            onApply={v => { setSearch(v.search || ''); setStageF(v.stageF || ''); setStatusF(v.statusF || ''); setPriF(v.priF || ''); setGroupF(v.groupF || ''); setSuppF(v.suppF || ''); setReplyF(v.replyF || '') }} />
         </>}
         {selected.size > 0 && (
           <div className="flex items-center gap-2">
@@ -737,6 +748,8 @@ export default function Leads() {
                     </td>
                     <td className="px-4 py-3">
                       <span className={`badge text-[11px] ${stc}`}>{l.status || '—'}</span>
+                      {l.repliedAt ? <span className="badge text-[10px] font-bold bg-emerald-100 text-emerald-800 mt-1 block w-fit" title={`Replied ${new Date(l.repliedAt).toLocaleString('en-IN')} — see the Replies page`}>↩ Replied · {ago(l.repliedAt)}</span>
+                        : l.autoReplyAt ? <span className="badge text-[10px] bg-amber-100 text-amber-800 mt-1 block w-fit" title="Only an automatic reply (out of office) came back — not a person">🤖 Auto-reply · {ago(l.autoReplyAt)}</span> : null}
                       <SuppressionBadges lead={l} className="mt-1 block" />
                     </td>
                     <td className="px-4 py-3">

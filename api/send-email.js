@@ -324,7 +324,7 @@ module.exports = async (req, res) => {
     const fhKey = `email:first-hit:${leadId}:${campaignId || 'direct'}`;
     await set(fhKey, String(Date.now()), 7 * 24 * 3600).catch(() => {});
 
-    const sendRes = await fetch("https://gmail.googleapis.com/gmail/v1/users/me/messages/send", {
+    const sendRes = await fetch((process.env.GMAIL_API_BASE || "https://gmail.googleapis.com") + "/gmail/v1/users/me/messages/send", {
       method: "POST",
       headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
       body: JSON.stringify({ raw }),
@@ -361,7 +361,9 @@ module.exports = async (req, res) => {
     }
 
     await sendcap.confirm(slotId);
-    res.json({ success: true, messageId: result.id });
+    // Remember the Gmail thread: a later message in it that is not ours is a reply to THIS send (see _replies.js).
+    await require("./_replies").recordSent({ mailbox: gmailAccount, threadId: result.threadId, msgId: result.id, leadId, email: to, campaignId });
+    res.json({ success: true, messageId: result.id, threadId: result.threadId || null });
   } catch (err) {
     console.error("send-email error:", err.message);
     // Give the slot back only when nothing can have been sent; an unknown outcome keeps it used.
