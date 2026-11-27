@@ -12,6 +12,14 @@ const load = (key, fallback) => {
   try { return JSON.parse(localStorage.getItem(key)) || fallback } catch { return fallback }
 }
 
+// The browser copy is only a start-up cache — the server holds the real data. A big lead list does not
+// fit in the browser's storage (about 5 MB); that must never break the page. When it does not fit, the
+// old copy is removed (so a stale list is not shown next time) and the app simply loads from the server.
+const cache = (key, value) => {
+  try { localStorage.setItem(key, typeof value === 'string' ? value : JSON.stringify(value)) }
+  catch { try { localStorage.removeItem(key) } catch { /* storage unavailable */ } }
+}
+
 export function CRMProvider({ children }) {
   const [leads,      setLeads]      = useState(() => load('crm_leads', []))
   const [clients,    setClients]    = useState(() => load('crm_clients', []))
@@ -26,6 +34,9 @@ export function CRMProvider({ children }) {
   // this tab has never seen (and must not delete). Only a load changes it — never a save.
   const leadsRevRef  = useRef(Number(localStorage.getItem('crm_leads_rev')) || 0)
   const reloadRef    = useRef(null)
+  // false until this tab has loaded the real list from the server. Until then the lead list on screen is
+  // only the browser's start-up copy (possibly empty or old) and is never sent to the server.
+  const loadedRef    = useRef(false)
   const lastMergeReloadRef = useRef(0)
 
   // Admin "view as user" — stored in localStorage, never touches another user's localStorage cache
@@ -48,7 +59,7 @@ export function CRMProvider({ children }) {
     const res   = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
-      body: JSON.stringify(body.leads !== undefined ? { ...body, baseRev: leadsRevRef.current, clientId: CLIENT_ID } : body),
+      body: JSON.stringify(body.leads !== undefined && loadedRef.current ? { ...body, baseRev: leadsRevRef.current, clientId: CLIENT_ID } : { ...body, leads: undefined }),
     })
     if (!res.ok) {
       // The server now answers 500 when the database refused the write (it used to say "success").
@@ -86,12 +97,12 @@ export function CRMProvider({ children }) {
   const activityRef = useRef(activity)
 
   // Keep refs in sync with state
-  useEffect(() => { leadsRef.current    = leads;    localStorage.setItem('crm_leads',    JSON.stringify(leads))    }, [leads])
-  useEffect(() => { clientsRef.current  = clients;  localStorage.setItem('crm_clients',  JSON.stringify(clients))  }, [clients])
-  useEffect(() => { dealsRef.current    = deals;    localStorage.setItem('crm_deals',    JSON.stringify(deals))    }, [deals])
-  useEffect(() => { profilesRef.current = profiles; localStorage.setItem('crm_profiles', JSON.stringify(profiles)) }, [profiles])
-  useEffect(() => { settingsRef.current = settings; localStorage.setItem('crm_settings', JSON.stringify(settings)) }, [settings])
-  useEffect(() => { activityRef.current = activity; localStorage.setItem('crm_activity', JSON.stringify(activity.slice(-200))) }, [activity])
+  useEffect(() => { leadsRef.current    = leads;    cache('crm_leads',    leads)    }, [leads])
+  useEffect(() => { clientsRef.current  = clients;  cache('crm_clients',  clients)  }, [clients])
+  useEffect(() => { dealsRef.current    = deals;    cache('crm_deals',    deals)    }, [deals])
+  useEffect(() => { profilesRef.current = profiles; cache('crm_profiles', profiles) }, [profiles])
+  useEffect(() => { settingsRef.current = settings; cache('crm_settings', settings) }, [settings])
+  useEffect(() => { activityRef.current = activity; cache('crm_activity', activity.slice(-200)) }, [activity])
 
   // Helper: build the payload from refs (always current)
   function buildPayload() {
@@ -130,7 +141,7 @@ export function CRMProvider({ children }) {
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
     // Update ref and localStorage right now, before the useEffect fires
     leadsRef.current = newLeads
-    localStorage.setItem('crm_leads', JSON.stringify(newLeads))
+    cache('crm_leads', newLeads)
     try {
       await postSave({
         leads:    newLeads,
@@ -162,6 +173,7 @@ export function CRMProvider({ children }) {
       // localStorage is only the initial render cache; server is always authoritative.
       if (typeof data.leadsRev === 'number') { leadsRevRef.current = data.leadsRev; try { localStorage.setItem('crm_leads_rev', String(data.leadsRev)) } catch { /* cache only */ } }
       leadsRef.current = data.leads || []
+      loadedRef.current = true
       setLeads(data.leads    || [])
       setClients(data.clients || [])
       setDeals(data.deals    || [])
